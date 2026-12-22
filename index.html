@@ -665,8 +665,12 @@ body.busy .takes, body.busy .export .btn { opacity: .45; pointer-events: none; }
     return new Blob([encodeWav(out.getChannelData(0), sampleRate)], { type: "audio/wav" });
   }
   var VIDEO_TYPES = [
+    "video/mp4;codecs=avc1.640028,mp4a.40.2",
+    "video/mp4;codecs=avc3.640028,mp4a.40.2",
     "video/mp4;codecs=avc1.4D0028,mp4a.40.2",
-    "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
+    "video/mp4;codecs=avc1.42E01F,mp4a.40.2",
+    "video/mp4;codecs=avc1.640028,opus",
+    "video/mp4;codecs=avc3.640028,opus",
     "video/webm;codecs=vp9,opus",
     "video/webm;codecs=vp8,opus",
     "video/webm",
@@ -734,16 +738,57 @@ body.busy .takes, body.busy .export .btn { opacity: .45; pointer-events: none; }
     unlocked.catch(() => {
     });
     const run = async () => {
-      const sources = [];
+      let sources = [];
       let rec = null;
       let raf = 0;
       let stream = null;
-      const mimeType = pickVideoType();
+      let mimeType = pickVideoType();
+      const failures = [];
       try {
         if (!mimeType) throw new Error("bu taray\u0131c\u0131 video d\u0131\u015Fa aktarmay\u0131 desteklemiyor");
         const { items, from, to, offsetSec: offsetSec2 } = await step("kay\u0131tlar\u0131 okuma", plan, 6e4);
         await step("sesi a\xE7ma", resumed);
         await step("videoyu a\xE7ma", unlocked);
+        for (; ; ) {
+          try {
+            return await attempt(items, from, to, offsetSec2);
+          } catch (err) {
+            if (!err?.recorder) throw err;
+            badTypes.add(mimeType);
+            failures.push(`${mimeType.replace(/^.*codecs=/, "")}: ${err.message}`);
+            cleanupAttempt();
+            mimeType = pickVideoType();
+            if (!mimeType) throw new Error("hi\xE7bir video bi\xE7imi \xE7al\u0131\u015Fmad\u0131");
+          }
+        }
+      } catch (err) {
+        if (err === CANCEL) return null;
+        err.message += ` [${mimeType || "bi\xE7im yok"}, haz\u0131r: ${v.readyState}, ses: ${ctx.state} ${ctx.sampleRate} Hz, ${canvas.width}x${canvas.height}${failures.length ? ", denenen: " + failures.join(" | ") : ""}]`;
+        throw err;
+      } finally {
+        cleanupAttempt();
+        [mix, orig, el].forEach((n) => n.disconnect());
+        v.pause();
+        v.removeAttribute("src");
+        v.load();
+        v.remove();
+      }
+      function cleanupAttempt() {
+        cancelAnimationFrame(raf);
+        if (rec && rec.state !== "inactive") rec.stop();
+        sources.forEach((s) => {
+          try {
+            s.stop();
+          } catch {
+          }
+        });
+        sources = [];
+        orig.gain.cancelScheduledValues(0);
+        orig.gain.setValueAtTime(0, ctx.currentTime);
+        stream?.getVideoTracks().forEach((t) => t.stop());
+        v.pause();
+      }
+      async function attempt(items, from, to, offsetSec2) {
         v.pause();
         v.currentTime = from;
         await step("ba\u015Fa sarma", until(v, ["seeked", "canplay"], () => !v.seeking && v.readyState >= 2 && Math.abs(v.currentTime - from) < 0.5));
@@ -754,19 +799,25 @@ body.busy .takes, body.busy .export .btn { opacity: .45; pointer-events: none; }
         g2d.drawImage(v, 0, 0, canvas.width, canvas.height);
         stream = canvas.captureStream(30);
         out.stream.getAudioTracks().forEach((t) => stream.addTrack(t));
-        rec = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 5e6, audioBitsPerSecond: 16e4 });
+        const recorderError = (e) => Object.assign(new Error(e?.message || e?.name || "bilinmeyen hata"), { recorder: true });
+        try {
+          rec = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 5e6, audioBitsPerSecond: 128e3 });
+        } catch (e) {
+          throw recorderError(e);
+        }
         const chunks = [];
         rec.ondataavailable = (e) => e.data.size && chunks.push(e.data);
         const recFailed = new Promise((_, reject) => {
-          rec.onerror = () => {
-            badTypes.add(mimeType);
-            reject(new Error("kaydedici bu bi\xE7imde \xE7al\u0131\u015Fmad\u0131, tekrar basarsan ba\u015Fka bi\xE7im denenecek"));
-          };
+          rec.onerror = (e) => reject(recorderError(e.error));
         });
         recFailed.catch(() => {
         });
         await step("oynatma", v.play());
-        rec.start(1e3);
+        try {
+          rec.start(1e3);
+        } catch (e) {
+          throw recorderError(e);
+        }
         const t0 = ctx.currentTime - v.currentTime;
         const now = ctx.currentTime;
         orig.gain.setValueAtTime(guide, now);
@@ -799,32 +850,10 @@ body.busy .takes, body.busy .export .btn { opacity: .45; pointer-events: none; }
         await Promise.race([played, recFailed, aborted]);
         const stopped = new Promise((r) => rec.onstop = r);
         rec.stop();
-        await step("dosyay\u0131 kapatma", stopped);
+        await step("dosyay\u0131 kapatma", Promise.race([stopped, recFailed]));
         const blob = new Blob(chunks, { type: mimeType.split(";")[0] });
-        if (!blob.size) {
-          badTypes.add(mimeType);
-          throw new Error("dosya bo\u015F \xE7\u0131kt\u0131, tekrar basarsan ba\u015Fka bi\xE7im denenecek");
-        }
+        if (!blob.size) throw recorderError({ message: "dosya bo\u015F \xE7\u0131kt\u0131" });
         return blob;
-      } catch (err) {
-        if (err === CANCEL) return null;
-        err.message += ` [${mimeType || "bi\xE7im yok"}, haz\u0131r: ${v.readyState}, ses: ${ctx.state}]`;
-        throw err;
-      } finally {
-        cancelAnimationFrame(raf);
-        if (rec && rec.state !== "inactive") rec.stop();
-        sources.forEach((s) => {
-          try {
-            s.stop();
-          } catch {
-          }
-        });
-        [mix, orig, el].forEach((n) => n.disconnect());
-        stream?.getTracks().forEach((t) => t.stop());
-        v.pause();
-        v.removeAttribute("src");
-        v.load();
-        v.remove();
       }
     };
     return { done: run(), cancel: () => abort(CANCEL) };
