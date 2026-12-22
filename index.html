@@ -186,6 +186,11 @@ textarea[readonly] { opacity: .7; }
 .edit .time input { width: 88px; text-align: center; padding: 5px; }
 .edit .foot { display: flex; gap: 6px; }
 
+.serial { margin-bottom: 12px; }
+.serial[hidden] { display: none; }
+body.busy .serial .btn { opacity: .45; pointer-events: none; }
+.caption .next { display: block; margin-top: 6px; font-size: clamp(13px, 1.7vw, 18px); color: rgba(255,255,255,.8); text-shadow: 0 1px 4px #000, 0 0 10px #000; }
+
 </style>
 </head>
 <body>
@@ -299,6 +304,13 @@ textarea[readonly] { opacity: .7; }
       </details>
 
       <h2 class="list-title">Replikler <span id="lineCount" class="muted"></span></h2>
+      <div class="serial" id="serialBox" hidden>
+        <div class="export-row">
+          <button id="btnSerialRec" class="btn rec" type="button">● Seri kayıt</button>
+          <button id="btnSerialPlay" class="btn" type="button">▶ Seri prova</button>
+        </div>
+        <p class="hint">Video akarken replikleri arka arkaya oku, hepsi kendi yerine kaydolur. <b id="serialFrom"></b> Durdurursan o ana kadar bitirdiklerin kalır.</p>
+      </div>
       <ol id="lineList" class="lines"></ol>
       <p id="noLines" class="muted">Henüz replik yok. Yukarıdaki senaryo kutusuna yaz.</p>
     </aside>
@@ -409,6 +421,12 @@ textarea[readonly] { opacity: .7; }
      * @param {{ preroll?: number, postroll?: number, from?: number, to?: number,
      *           beep?: boolean, beforePlay?: () => Promise<void>, afterPlay?: () => void }} opts
      */
+    /** Art arda birden fazla replik: geri sayim ve metin sirayla ilerler. */
+    playLines(lines, opts = {}) {
+      const last = Math.max(...lines.map((l) => l.end));
+      const dur = Number.isFinite(this.video.duration) ? this.video.duration : Infinity;
+      return this.playLine(lines[0], { ...opts, lines, to: Math.min(dur, last + (opts.postroll ?? 1)) });
+    }
     async playLine(line, opts = {}) {
       if (this.session) this.stop("restart");
       const preroll = opts.preroll ?? 3;
@@ -418,7 +436,7 @@ textarea[readonly] { opacity: .7; }
       const to = opts.to ?? Math.min(dur, line.end + postroll);
       this.beepEnabled = opts.beep ?? true;
       const id = ++this._id;
-      this.session = { line, from, to, id };
+      this.session = { line, from, to, id, lines: opts.lines || null };
       this._lastCount = null;
       this._ensureAudio();
       await this._seek(from);
@@ -443,24 +461,27 @@ textarea[readonly] { opacity: .7; }
         const s = this.session;
         if (!s || s.id !== id) return;
         const t = this.video.currentTime;
-        const { line } = s;
+        const line = s.lines ? currentLine(s.lines, t) : s.line;
+        const i = s.lines ? s.lines.indexOf(line) : 0;
+        const room = i > 0 ? line.start - s.lines[i - 1].end : Infinity;
         let phase = "live";
         let count = null;
         if (t < line.start) {
           phase = "pre";
           const c = Math.ceil(line.start - t - 1e-6);
-          count = c >= 1 && c <= 3 ? c : null;
+          count = c >= 1 && c <= 3 && c <= room ? c : null;
         } else if (t > line.end) {
           phase = "post";
         }
         const progress = Math.min(1, Math.max(0, (t - line.start) / (line.end - line.start)));
         const heard = t + (this._audioCtx?.outputLatency || 0);
         const beepCount = Math.ceil(line.start - heard - 1e-6);
-        this._beepFor(
+        if (i === 0) this._beepFor(
+          // seri okumada yalniz ilk replikte bip: konusmanin ustune binmesin
           heard < line.start ? "pre" : heard > line.end ? "post" : "live",
           beepCount >= 1 && beepCount <= 3 ? beepCount : null
         );
-        this.onTick({ t, phase, count, progress, line });
+        this.onTick({ t, phase, count, progress, line, next: s.lines?.[i + 1] || null });
         if (t >= s.to || this.video.ended) {
           this.stop("ended");
           return;
@@ -510,6 +531,11 @@ textarea[readonly] { opacity: .7; }
       });
     }
   };
+  function currentLine(lines, t) {
+    let i = 0;
+    for (let k = 0; k < lines.length; k++) if (t >= lines[k].start) i = k;
+    return t > lines[i].end && i + 1 < lines.length ? lines[i + 1] : lines[i];
+  }
 
   // src/core/recorder.js
   var MIME_CANDIDATES = [
@@ -660,7 +686,7 @@ textarea[readonly] { opacity: .7; }
     }
   };
   function takeSegment(line, take, offsetSec2 = 0) {
-    let at = Math.max(take.from, line.start - DUB_LEAD);
+    let at = Math.max(take.from, take.cutFrom ?? line.start - DUB_LEAD);
     let offset = at - take.from + (take.lead || 0) + offsetSec2;
     if (offset < 0) {
       at -= offset;
@@ -668,6 +694,29 @@ textarea[readonly] { opacity: .7; }
     }
     const duration = Math.min(take.to - at, take.buffer.duration - offset);
     return duration > 0 ? { at, offset, duration } : null;
+  }
+  function sliceSerial(lines, { from, to, level }) {
+    const cuts = lines.map((l) => ({ line: l, cutFrom: Math.max(from, l.start - 0.5), to: Math.min(to, l.end + 1) }));
+    for (let i = 1; i < cuts.length; i++) {
+      const a = cuts[i - 1];
+      const b = cuts[i];
+      if (a.to <= b.cutFrom) continue;
+      const mid = (a.line.end + b.line.start) / 2;
+      const lo = Math.min(mid, a.line.end) - 0.2;
+      const hi = Math.max(mid, b.line.start) + 0.2;
+      let best = mid;
+      let bestV = Infinity;
+      for (let t = lo; t <= hi; t += 0.02) {
+        const v = level(t) + Math.abs(t - mid) * 1e-4;
+        if (v < bestV) {
+          bestV = v;
+          best = t;
+        }
+      }
+      a.to = best;
+      b.cutFrom = best;
+    }
+    return cuts;
   }
 
   // src/core/wav.js
@@ -1312,6 +1361,10 @@ textarea[readonly] { opacity: .7; }
     asrProgress: $("asrProgress"),
     asrFill: $("asrFill"),
     asrStatus: $("asrStatus"),
+    serialBox: $("serialBox"),
+    serialFrom: $("serialFrom"),
+    btnSerialRec: $("btnSerialRec"),
+    btnSerialPlay: $("btnSerialPlay"),
     exportBox: $("exportBox"),
     exportRange: $("exportRange"),
     exportCanvas: $("exportCanvas"),
@@ -1685,6 +1738,9 @@ ${t} - `;
       li.addEventListener("click", () => selectLine(line.key, true));
       els.lineList.append(li);
     });
+    els.serialBox.hidden = state.lines.length < 2;
+    const at = state.lines.findIndex((l) => l.key === state.selectedKey);
+    els.serialFrom.textContent = at > 0 ? `${at + 1}. replikten ba\u015Flar.` : "Ba\u015Ftan ba\u015Flar.";
     els.exportBox.hidden = state.takes.size === 0;
     els.exportReady.hidden = !exported;
     renderTimeline();
@@ -1857,13 +1913,15 @@ ${t} - `;
   var leadSamples = [];
   function measureLead(t) {
     const s = player.session;
-    if (!s || t <= s.from + 0.2 || leadSamples.length >= 200) return;
-    leadSamples.push((performance.now() - mic.startedAt) / 1e3 - (t - s.from));
+    if (!s || t <= s.from + 0.2) return;
+    leadSamples.push([t, (performance.now() - mic.startedAt) / 1e3 - (t - s.from)]);
   }
-  function takeLead() {
-    const v = leadSamples.sort((a, b) => a - b);
-    const m = v[Math.floor(v.length / 2)] || 0;
-    return m > 0 && m < 3 ? m : 0;
+  function takeLead(a = -Infinity, b = Infinity) {
+    let v = leadSamples.filter(([t]) => t >= a && t <= b);
+    if (v.length < 5) v = leadSamples;
+    const d = v.map((x) => x[1]).sort((x, y) => x - y);
+    const m = d[Math.floor(d.length / 2)] || 0;
+    return m > 0 ? m : 0;
   }
   function wordEnds(words) {
     const w = words.map((x) => x.length + 1.5);
@@ -1872,7 +1930,7 @@ ${t} - `;
     return w.map((x) => (acc += x) / sum);
   }
   var captionEnds = [];
-  function handleTick({ t, phase, count, progress, line }) {
+  function handleTick({ t, phase, count, progress, line, next }) {
     if (state.mode === "record") measureLead(t);
     if (phase === "pre" && count) {
       els.countdown.textContent = String(count);
@@ -1892,6 +1950,11 @@ ${t} - `;
         box.append(h("span", "w", w));
       });
       els.caption.replaceChildren(box);
+      if (next) els.caption.append(h("span", "next", "S\u0131radaki: " + next.text));
+      if (player.session?.lines) {
+        state.selectedKey = line.key;
+        els.lineList.querySelectorAll(".line").forEach((li) => li.classList.toggle("selected", li.dataset.key === line.key));
+      }
     }
     els.caption.classList.toggle("recording", state.mode === "record");
     const spans = els.caption.querySelectorAll(".w");
@@ -1906,14 +1969,15 @@ ${t} - `;
     return { preroll: Number(els.preroll.value), beep: els.beep.checked, ...extra };
   }
   async function startSession(mode, line, opts, guide = guideLevel()) {
+    const serial = Array.isArray(line);
     setMode(mode);
     setGuide(guide);
     try {
-      await player.playLine(line, opts);
+      await (serial ? player.playLines(line, opts) : player.playLine(line, opts));
     } catch (err) {
       setStatus("Oynatma ba\u015Flat\u0131lamad\u0131: " + (err?.message || err), "error");
       if (player.active) player.stop("error");
-      else await handleStop("error", { line });
+      else await handleStop("error", { line: serial ? line[0] : line });
     }
   }
   function rehearse(line) {
@@ -1932,7 +1996,7 @@ ${t} - `;
       setStatus("Mikrofona eri\u015Filemedi: " + (err?.message || err), "error");
       return;
     }
-    setStatus("Kay\u0131t ba\u015Flad\u0131\u2026 Durdurursan kay\u0131t iptal olur.");
+    setStatus(Array.isArray(line) ? "Seri kay\u0131t ba\u015Flad\u0131\u2026 Durdurursan bitirdi\u011Fin replikler kal\u0131r." : "Kay\u0131t ba\u015Flad\u0131\u2026 Durdurursan kay\u0131t iptal olur.");
     leadSamples = [];
     await startSession("record", line, playOpts({ beforePlay: () => mic.start() }));
     if (!player.active && mic.rec && mic.rec.state === "recording") await mic.cancel();
@@ -1952,6 +2016,47 @@ ${t} - `;
     }
     startSession("review", line, { from: Math.max(0, line.start - 2), to: take.to, beep: false });
   }
+  function serialLines() {
+    const i = Math.max(0, state.lines.findIndex((l) => l.key === state.selectedKey));
+    return state.lines.slice(i);
+  }
+  els.btnSerialRec.addEventListener("click", () => record(serialLines()));
+  els.btnSerialPlay.addEventListener("click", () => {
+    if (state.mode !== "idle" || !requireVideo()) return;
+    setStatus("Seri prova: replikleri s\u0131rayla oku, kay\u0131t yok.");
+    startSession("rehearse", serialLines(), playOpts());
+  });
+  async function saveSerial(session, blob, stoppedAt) {
+    const done = session.lines.filter((l) => l.end <= stoppedAt + 0.05);
+    if (!done.length) {
+      setStatus("Hi\xE7 replik tamamlanmad\u0131, kay\u0131t al\u0131nmad\u0131.");
+      return;
+    }
+    let buffer;
+    try {
+      buffer = await getPlayCtx().decodeAudioData(await blob.arrayBuffer());
+    } catch {
+      setStatus("Kay\u0131t \xE7\xF6z\xFClemedi, tekrar dene.", "error");
+      return;
+    }
+    const data = buffer.getChannelData(0);
+    const all = takeLead();
+    const level = (t) => {
+      const c = (t - session.from + all) * buffer.sampleRate;
+      const w = buffer.sampleRate * 0.03;
+      let sum = 0;
+      for (let i = Math.max(0, Math.round(c - w)); i < Math.min(data.length, c + w); i++) sum += data[i] * data[i];
+      return Math.sqrt(sum / (2 * w));
+    };
+    for (const { line, cutFrom, to } of sliceSerial(done, { from: session.from, to: Math.min(session.to, stoppedAt), level })) {
+      state.takes.add(line, { blob, from: session.from, cutFrom, to, lead: takeLead(line.start, line.end), createdAt: Date.now(), buffer });
+    }
+    exported = null;
+    const rest = session.lines.length - done.length;
+    state.selectedKey = (rest ? session.lines[done.length] : session.lines[0]).key;
+    setStatus(`${done.length} replik kaydedildi. "\u25B6 Oynat" ile hepsini dinle.` + (rest ? " Seri kayda basarsan kald\u0131\u011F\u0131n yerden devam eder." : ""), "ok");
+    renderLines();
+  }
   function listenOriginal(line) {
     if (state.mode !== "idle" || !requireVideo()) return;
     const take = takeOf(line);
@@ -1964,7 +2069,11 @@ ${t} - `;
     clearOverlays();
     stopDub();
     if (mode === "record") {
-      if (reason === "ended") {
+      if (session.lines && reason !== "error") {
+        const stoppedAt = els.video.currentTime;
+        const blob = await mic.stop();
+        if (blob?.size) await saveSerial(session, blob, stoppedAt);
+      } else if (reason === "ended") {
         const blob = await mic.stop();
         if (blob && blob.size > 0) saveTake(session, blob);
         else setStatus("Kay\u0131t bo\u015F geldi, tekrar dene.", "error");
@@ -2015,7 +2124,7 @@ ${t} - `;
   async function downloadTake(line, take) {
     try {
       await decodeTake(take);
-      const from = Math.max(take.from, line.start - DUB_LEAD);
+      const from = takeSegment(line, take, offsetSec()).at;
       const wav = await renderWav([{ line, take }], { from, to: take.to, offsetSec: offsetSec() });
       const no = state.lines.indexOf(line) + 1;
       await saveFile(wav, `${baseName()} - replik ${no} - kayit ${take.no}.wav`);
