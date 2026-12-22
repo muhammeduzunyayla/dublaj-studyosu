@@ -172,11 +172,25 @@ body.busy .takes, body.busy .export .btn { opacity: .45; pointer-events: none; }
   .topbar .btn { white-space: nowrap; }
 }
 
+.asr select, .edit input { background: var(--panel-2); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 7px 8px; font: inherit; }
+.progress { height: 6px; margin-top: 10px; background: var(--panel-2); border-radius: 3px; overflow: hidden; }
+.progress[hidden] { display: none; }
+#asrFill { height: 100%; width: 0; background: var(--accent); transition: width .2s; }
+#asrStatus.error { color: var(--rec); }
+#asrStatus.ok { color: var(--ok); }
+textarea[readonly] { opacity: .7; }
+.edit { display: grid; gap: 8px; margin: 8px 0; cursor: default; }
+.edit .text-in { width: 100%; }
+.edit .time { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 13px; }
+.edit .time > span { width: 58px; color: var(--muted); }
+.edit .time input { width: 88px; text-align: center; padding: 5px; }
+.edit .foot { display: flex; gap: 6px; }
+
 </style>
 </head>
 <body>
   <header class="topbar">
-    <h1>Dublaj Stüdyosu <small>Aşama 2</small></h1>
+    <h1>Dublaj Stüdyosu <small>Aşama 3</small></h1>
     <div class="topbar-actions">
       <span id="videoName" class="muted"></span>
       <label class="btn primary" for="videoInput">Video seç</label>
@@ -256,6 +270,28 @@ body.busy .takes, body.busy .export .btn { opacity: .45; pointer-events: none; }
     <aside class="side">
       <details class="script-box" id="scriptBox" open>
         <summary>Senaryo</summary>
+        <div class="asr">
+          <div class="export-row">
+            <select id="asrLang" aria-label="Videodaki dil">
+              <option value="tr">Türkçe konuşuluyor</option>
+              <option value="en">İngilizce konuşuluyor</option>
+              <option value="de">Almanca konuşuluyor</option>
+              <option value="fr">Fransızca konuşuluyor</option>
+              <option value="es">İspanyolca konuşuluyor</option>
+              <option value="it">İtalyanca konuşuluyor</option>
+              <option value="ja">Japonca konuşuluyor</option>
+              <option value="ko">Korece konuşuluyor</option>
+            </select>
+            <select id="asrModel" aria-label="Doğruluk">
+              <option value="turbo">En doğru (760 MB, bilgisayar)</option>
+              <option value="small">Dengeli (560 MB)</option>
+              <option value="base">Hızlı (200 MB)</option>
+            </select>
+            <button id="btnAsr" class="btn primary" type="button">✨ Replikleri çıkar</button>
+          </div>
+          <div id="asrProgress" class="progress" hidden><div id="asrFill"></div></div>
+          <p id="asrStatus" class="hint" role="status">Videodaki konuşmayı dinleyip senaryoyu zamanlarıyla yazar. İlk kullanımda bir kerelik model iner. Video cihazından çıkmaz.</p>
+        </div>
         <textarea id="scriptText" spellcheck="false" rows="8"
           placeholder="00:12.5 - 00:15.0 | Buradan hemen gitmemiz lazım!"></textarea>
         <p class="hint">Her satır: <code>başlangıç - bitiş | metin</code> (örnek <code>00:12.5 - 00:15.0 | ...</code>). <code>#</code> ile başlayan satır yorumdur.</p>
@@ -330,6 +366,8 @@ body.busy .takes, body.busy .export .btn { opacity: .45; pointer-events: none; }
         return;
       }
       lines.push({
+        row: i,
+        // senaryo metnindeki satır (düzenleme için)
         key: lineKey(start, end),
         start,
         end,
@@ -601,6 +639,14 @@ body.busy .takes, body.busy .export .btn { opacity: .45; pointer-events: none; }
         }
       }
     }
+    /** Replik duzenlenince (zaman ve/veya metin) kayitlari yeni anahtara tasir. */
+    rename(oldKey, line) {
+      const g = this._map.get(oldKey);
+      if (!g) return;
+      this._map.delete(oldKey);
+      g.text = line.text;
+      this._map.set(line.key, g);
+    }
     clear() {
       this._map.clear();
     }
@@ -859,6 +905,266 @@ body.busy .takes, body.busy .export .btn { opacity: .45; pointer-events: none; }
     return { done: run(), cancel: () => abort(CANCEL) };
   }
 
+  // src/core/transcript.js
+  var WIN = 0.03;
+  function levels(samples, rate) {
+    const w = Math.round(WIN * rate);
+    const out = new Float32Array(Math.ceil(samples.length / w));
+    for (let i = 0; i < out.length; i++) {
+      let sum = 0;
+      const end = Math.min(samples.length, (i + 1) * w);
+      for (let j = i * w; j < end; j++) sum += samples[j] * samples[j];
+      out[i] = Math.sqrt(sum / Math.max(1, end - i * w));
+    }
+    return out;
+  }
+  function splitAudio(samples, rate, { max = 28, min = 16, silence = 25e-4, gap = 2 } = {}) {
+    const lv = levels(samples, rate);
+    const total = samples.length / rate;
+    const idx = (t) => Math.min(lv.length, Math.round(t / WIN));
+    const regions = [];
+    let from = -1;
+    let last = -1;
+    for (let i = 0; i < lv.length; i++) {
+      if (lv[i] < silence) continue;
+      if (from < 0) from = i;
+      else if ((i - last) * WIN > gap) {
+        regions.push([from * WIN, (last + 1) * WIN]);
+        from = i;
+      }
+      last = i;
+    }
+    if (from >= 0) regions.push([from * WIN, (last + 1) * WIN]);
+    const out = [];
+    for (let [a, b] of regions) {
+      a = Math.max(0, a - 0.2);
+      b = Math.min(total, b + 0.3);
+      while (b - a > max) {
+        let best = idx(a + max);
+        let bestV = Infinity;
+        for (let i = idx(a + min); i < idx(a + max); i++) {
+          const v = (lv[i - 3] ?? 0) + (lv[i - 2] ?? 0) + (lv[i - 1] ?? 0) + lv[i] + (lv[i + 1] ?? 0) + (lv[i + 2] ?? 0) + (lv[i + 3] ?? 0);
+          if (v < bestV) {
+            bestV = v;
+            best = i;
+          }
+        }
+        const cut = best * WIN;
+        out.push({ start: a, end: cut });
+        a = cut;
+      }
+      if (b - a > 0.3) out.push({ start: a, end: b });
+    }
+    return out;
+  }
+  var GHOSTS = [
+    /^alt\s?yazı\s*:?\s*m\.?\s?k\.?$/i,
+    /^(izlediğiniz|dinlediğiniz) için teşekkür(ler| ederim| ederiz)$/i,
+    /^abone ol(mayı unutmayın)?$/i,
+    /^(thanks|thank you)( so much| very much)? for watching$/i,
+    /^subtitles? by .*$/i,
+    /^[\[(♪*].*[\])♪*]$/,
+    /^[^\p{L}\p{N}]*$/u
+  ];
+  var isGhost = (t) => GHOSTS.some((re) => re.test(t.replace(/[.!?…]+$/, "").trim()));
+  function wordsToLines(words, { pause = 0.7, maxLen = 7 } = {}) {
+    const lines = [];
+    let cur = null;
+    for (const w of words) {
+      if (!w.text.trim() || !Number.isFinite(w.start)) continue;
+      let end = Number.isFinite(w.end) && w.end > w.start ? w.end : w.start + 0.2;
+      end = Math.min(end, w.start + 0.6 + w.text.trim().length * 0.12);
+      if (cur) {
+        const gap = w.start - cur.end;
+        const len = w.start - cur.start;
+        const sentence = /[.!?…]["”']?$/.test(cur.text.trim());
+        const comma = /[,;:]$/.test(cur.text.trim());
+        if (gap > pause || sentence && len > 0.8 || comma && len > maxLen * 0.6 || len > maxLen) {
+          lines.push(cur);
+          cur = null;
+        }
+      }
+      if (!cur) cur = { start: w.start, end, text: w.text };
+      else {
+        cur.text += w.text;
+        cur.end = Math.max(cur.end, end);
+      }
+    }
+    if (cur) lines.push(cur);
+    const out = [];
+    for (const l of lines) {
+      const text = l.text.replace(/\|/g, " ").replace(/\s+/g, " ").trim();
+      if (isGhost(text)) continue;
+      const n = out.length;
+      if (n >= 2 && out[n - 1].text === text && out[n - 2].text === text) continue;
+      out.push({ start: l.start, end: l.end, text });
+    }
+    for (let i = 0; i < out.length; i++) {
+      const next = out[i + 1];
+      out[i].end = Math.max(out[i].start + 0.3, next ? Math.min(out[i].end, next.start) : out[i].end);
+    }
+    return out;
+  }
+  function lineToText({ start, end, text }) {
+    let a = formatTime(start);
+    let b = formatTime(end);
+    if (a === b) b = formatTime(start + 0.1);
+    return `${a} - ${b} | ${text}`;
+  }
+  function linesToScript(lines) {
+    return lines.map(lineToText).join("\n") + (lines.length ? "\n" : "");
+  }
+
+  // src/core/asr.js
+  var LIB = "https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.2.0";
+  var RATE = 16e3;
+  var MODELS = {
+    base: "onnx-community/whisper-base_timestamped",
+    small: "onnx-community/whisper-small_timestamped",
+    turbo: "onnx-community/whisper-large-v3-turbo_timestamped"
+  };
+  function workerMain() {
+    let asr = null;
+    self.onmessage = async ({ data }) => {
+      try {
+        if (data.type === "load") {
+          const { pipeline } = await import(data.lib);
+          const files = {};
+          const options = (device2) => ({
+            device: device2,
+            dtype: device2 === "webgpu" ? { encoder_model: data.model.includes("turbo") ? "q4" : "fp32", decoder_model_merged: "q4" } : "q8",
+            progress_callback: (p) => {
+              if (p.status !== "progress" || !p.total) return;
+              files[p.file] = [p.loaded, p.total];
+              const v = Object.values(files);
+              self.postMessage({ type: "download", loaded: v.reduce((a, x) => a + x[0], 0), total: v.reduce((a, x) => a + x[1], 0) });
+            }
+          });
+          let device = "wasm";
+          try {
+            if (self.navigator.gpu && await self.navigator.gpu.requestAdapter()) device = "webgpu";
+          } catch {
+          }
+          try {
+            asr = await pipeline("automatic-speech-recognition", data.model, options(device));
+          } catch (err) {
+            if (device === "wasm") throw err;
+            device = "wasm";
+            asr = await pipeline("automatic-speech-recognition", data.model, options(device));
+          }
+          self.postMessage({ type: "ready", device });
+        } else if (data.type === "run") {
+          const out = await asr(data.audio, { return_timestamps: "word", language: data.language, task: "transcribe" });
+          self.postMessage({ type: "result", chunks: out.chunks || [] });
+        }
+      } catch (err) {
+        self.postMessage({ type: "error", message: String(err && err.message || err) });
+      }
+    };
+  }
+  function createWorker() {
+    const url = URL.createObjectURL(new Blob([`(${workerMain})()`], { type: "text/javascript" }));
+    const w = new Worker(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1e4);
+    return w;
+  }
+  async function extractAudio(file) {
+    const Ctx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    const buf = await new Ctx(1, 1, RATE).decodeAudioData(await file.arrayBuffer());
+    const mono = new Float32Array(buf.length);
+    for (let c = 0; c < buf.numberOfChannels; c++) {
+      const d = buf.getChannelData(c);
+      for (let i = 0; i < d.length; i++) mono[i] += d[i] / buf.numberOfChannels;
+    }
+    return mono;
+  }
+  var Transcriber = class {
+    constructor() {
+      this._worker = null;
+      this._model = null;
+      this._reject = null;
+      this.device = null;
+    }
+    cancel() {
+      this._worker?.terminate();
+      this._worker = null;
+      this._model = null;
+      this._reject?.(Object.assign(new Error("iptal"), { cancelled: true }));
+      this._reject = null;
+    }
+    _call(msg, transfer, doneType, onMsg) {
+      return new Promise((resolve, reject) => {
+        this._reject = reject;
+        const w = this._worker;
+        w.onerror = (e) => reject(new Error(e.message || "konu\u015Fma tan\u0131ma ba\u015Flat\u0131lamad\u0131 (internet ba\u011Flant\u0131s\u0131n\u0131 kontrol et)"));
+        w.onmessage = ({ data }) => {
+          if (data.type === doneType) resolve(data);
+          else if (data.type === "error") reject(new Error(data.message));
+          else onMsg?.(data);
+        };
+        w.postMessage(msg, transfer);
+      });
+    }
+    /**
+     * @param {{ file: Blob, model: 'base'|'small'|'turbo', language: string,
+     *   onStatus: (s: {step: string, loaded?: number, total?: number, done?: number, of?: number}) => void,
+     *   onLines: (lines: any[]) => void }} o
+     */
+    async run({ file, model, language, onStatus, onLines }) {
+      let stopped = false;
+      const guard = new Promise((_, reject) => {
+        this._reject = (e) => {
+          stopped = true;
+          reject(e);
+        };
+      });
+      guard.catch(() => {
+      });
+      try {
+        onStatus({ step: "audio" });
+        const audio = await Promise.race([extractAudio(file), guard]);
+        const parts = splitAudio(audio, RATE);
+        if (!parts.length) return [];
+        if (this._model !== model) {
+          this._worker?.terminate();
+          this._worker = createWorker();
+          onStatus({ step: "model" });
+          const { device } = await this._call(
+            { type: "load", lib: LIB, model: MODELS[model] },
+            [],
+            "ready",
+            (m) => onStatus({ step: "download", loaded: m.loaded, total: m.total })
+          );
+          this.device = device;
+          this._model = model;
+        }
+        const words = [];
+        let lines = [];
+        for (let i = 0; i < parts.length; i++) {
+          onStatus({ step: "listen", done: i, of: parts.length });
+          const p = parts[i];
+          const clip = audio.slice(Math.round(p.start * RATE), Math.round(p.end * RATE));
+          const { chunks } = await this._call({ type: "run", audio: clip, language }, [clip.buffer], "result");
+          for (const c of chunks) {
+            words.push({ text: c.text, start: p.start + c.timestamp[0], end: Math.min(p.end, p.start + (c.timestamp[1] ?? c.timestamp[0])) });
+          }
+          lines = wordsToLines(words);
+          onLines(lines);
+        }
+        return lines;
+      } catch (err) {
+        if (!stopped && !err.cancelled) this.cancelQuietly();
+        throw err;
+      } finally {
+        this._reject = null;
+      }
+    }
+    cancelQuietly() {
+      this._reject = null;
+      this.cancel();
+    }
+  };
+
   // src/platform/web.js
   async function getMicStream() {
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -971,6 +1277,12 @@ body.busy .takes, body.busy .export .btn { opacity: .45; pointer-events: none; }
     preroll: $("preroll"),
     beep: $("beep"),
     dubOn: $("dubOn"),
+    asrLang: $("asrLang"),
+    asrModel: $("asrModel"),
+    btnAsr: $("btnAsr"),
+    asrProgress: $("asrProgress"),
+    asrFill: $("asrFill"),
+    asrStatus: $("asrStatus"),
     exportBox: $("exportBox"),
     exportRange: $("exportRange"),
     exportCanvas: $("exportCanvas"),
@@ -1061,6 +1373,8 @@ body.busy .takes, body.busy .export .btn { opacity: .45; pointer-events: none; }
     }
     player.stop("user");
     exportJob?.cancel();
+    if (asrRunning) transcriber.cancel();
+    editingKey = null;
     state.takes.clear();
     exported = null;
     renderLines();
@@ -1238,6 +1552,66 @@ ${t} - `;
     ta.dispatchEvent(new Event("input"));
   }
   els.btnStamp.addEventListener("click", stampTime);
+  var transcriber = new Transcriber();
+  var asrRunning = false;
+  function asrStatus(msg, kind = "", progress = null) {
+    els.asrStatus.textContent = msg;
+    els.asrStatus.className = "hint " + kind;
+    els.asrProgress.hidden = progress === null;
+    if (progress !== null) els.asrFill.style.width = Math.round(progress * 100) + "%";
+  }
+  var mb = (n) => Math.round(n / 1048576);
+  els.btnAsr.addEventListener("click", async () => {
+    if (asrRunning) return transcriber.cancel();
+    if (!requireVideo()) return asrStatus("\xD6nce bir video se\xE7.", "error");
+    if (state.mode !== "idle") return;
+    const before = els.scriptText.value;
+    if (before.trim() && before !== SAMPLE_SCRIPT) {
+      const extra = state.takes.size ? " Kay\u0131tl\u0131 repliklerin e\u015Fle\u015Fmeyebilir; \xF6nemli kay\u0131tlar\u0131n\u0131 \xF6nce indir." : "";
+      if (!window.confirm("Senaryo kutusundaki metin silinip yenisi yaz\u0131lacak." + extra + " Devam edilsin mi?")) return;
+    }
+    asrRunning = true;
+    editingKey = null;
+    els.btnAsr.textContent = "\u25A0 Durdur";
+    els.asrLang.disabled = els.asrModel.disabled = true;
+    els.scriptText.readOnly = true;
+    saveSettings();
+    const release = await keepAwake();
+    const t0 = performance.now();
+    try {
+      const lines = await transcriber.run({
+        file: currentFile,
+        model: els.asrModel.value,
+        language: els.asrLang.value,
+        onStatus: (s) => {
+          if (s.step === "audio") asrStatus("Videonun sesi okunuyor\u2026", "", 0);
+          if (s.step === "model") asrStatus("Model haz\u0131rlan\u0131yor\u2026", "", 0);
+          if (s.step === "download") {
+            const p = s.loaded / s.total;
+            asrStatus(p < 1 ? `Model iniyor (bir kerelik): ${mb(s.loaded)} / ${mb(s.total)} MB` : "Model a\xE7\u0131l\u0131yor, biraz s\xFCrebilir\u2026", "", p);
+          }
+          if (s.step === "listen") asrStatus(`Konu\u015Fmalar dinleniyor\u2026 %${Math.round(s.done / s.of * 100)}`, "", s.done / s.of);
+        },
+        onLines: (lines2) => {
+          els.scriptText.value = linesToScript(lines2);
+          applyScript();
+        }
+      });
+      const sec = Math.round((performance.now() - t0) / 1e3);
+      if (lines.length) {
+        asrStatus(`${lines.length} replik bulundu (${sec} sn${transcriber.device === "wasm" ? ", ekran kart\u0131 kullan\u0131lamad\u0131" : ""}). Hatal\u0131 olanlar\u0131 "\u270E D\xFCzelt" ile d\xFCzelt.`, "ok");
+      } else asrStatus("Videoda konu\u015Fma bulunamad\u0131. Dil se\xE7imini kontrol et.", "error");
+    } catch (err) {
+      if (err.cancelled) asrStatus("Durduruldu.");
+      else asrStatus("Replikler \xE7\u0131kar\u0131lamad\u0131: " + (err?.message || err), "error");
+    } finally {
+      asrRunning = false;
+      release();
+      els.btnAsr.textContent = "\u2728 Replikleri \xE7\u0131kar";
+      els.asrLang.disabled = els.asrModel.disabled = false;
+      els.scriptText.readOnly = false;
+    }
+  });
   function renderLines() {
     els.lineList.replaceChildren();
     els.noLines.hidden = state.lines.length > 0;
@@ -1267,17 +1641,112 @@ ${t} - `;
         mk("\u25B6 Prova", "", rehearse),
         mk("\u25CF Kay\u0131t", "rec", record),
         mk("\u{1F3A7} Dinle", "", listenTake, !takeOf(line)),
-        mk("Orijinal", "", listenOriginal)
+        mk("Orijinal", "", listenOriginal),
+        mk("\u270E D\xFCzelt", "", () => {
+          editingKey = editingKey === line.key ? null : line.key;
+          renderLines();
+        })
       );
       li.append(meta, h("div", "text", line.text));
       if (takes.length) li.append(renderTakes(line, takes));
       li.append(actions);
+      if (editingKey === line.key) li.append(renderEditor(line));
       li.addEventListener("click", () => selectLine(line.key, true));
       els.lineList.append(li);
     });
     els.exportBox.hidden = state.takes.size === 0;
     els.exportReady.hidden = !exported;
     renderTimeline();
+  }
+  var editingKey = null;
+  function replaceRow(line, text) {
+    const rows = els.scriptText.value.split(/\r?\n/);
+    if (text === null) rows.splice(line.row, 1);
+    else rows[line.row] = text;
+    els.scriptText.value = rows.join("\n");
+    clearTimeout(parseTimer);
+    applyScript();
+  }
+  function renderEditor(line) {
+    const box = h("div", "edit");
+    box.addEventListener("click", (e) => e.stopPropagation());
+    const text = h("input", "text-in");
+    text.value = line.text;
+    text.setAttribute("aria-label", "Replik metni");
+    const timeRow = (label, value) => {
+      const row = h("div", "time");
+      const input = h("input", "mono");
+      input.value = formatTime(value);
+      input.setAttribute("aria-label", label);
+      const btn = (t, title, fn) => {
+        const b2 = h("button", "btn small", t);
+        b2.type = "button";
+        b2.title = title;
+        b2.addEventListener("click", () => {
+          const v = fn(parseTime(input.value));
+          if (Number.isFinite(v)) input.value = formatTime(v);
+        });
+        return b2;
+      };
+      row.append(
+        h("span", "", label),
+        btn("\u22120.1", "0.1 saniye geri", (v) => Math.max(0, v - 0.1)),
+        input,
+        btn("+0.1", "0.1 saniye ileri", (v) => v + 0.1),
+        btn("\u23F1 Video burada", "Videonun \u015Fu anki zaman\u0131n\u0131 yaz", () => els.video.currentTime)
+      );
+      return { row, input };
+    };
+    const a = timeRow("Ba\u015Flang\u0131\xE7", line.start);
+    const b = timeRow("Biti\u015F", line.end);
+    const save = () => {
+      const start = parseTime(a.input.value);
+      const end = parseTime(b.input.value);
+      const body = text.value.replace(/\|/g, " ").trim();
+      if (!(end > start) || !body) {
+        setStatus("Kaydedilmedi: biti\u015F ba\u015Flang\u0131\xE7tan sonra olmal\u0131, metin bo\u015F olmamal\u0131.", "error");
+        return;
+      }
+      const key = lineKey(start, end);
+      if (key !== line.key && state.lines.some((l) => l.key === key)) {
+        setStatus("Kaydedilmedi: ayn\u0131 zamanda ba\u015Fka bir replik var.", "error");
+        return;
+      }
+      state.takes.rename(line.key, { key, text: body });
+      state.selectedKey = key;
+      editingKey = null;
+      exported = null;
+      replaceRow(line, lineToText({ start, end, text: body }));
+      setStatus("Replik d\xFCzeltildi.", "ok");
+    };
+    const foot = h("div", "foot");
+    const mk = (t, cls, fn) => {
+      const x = h("button", "btn small " + cls, t);
+      x.type = "button";
+      x.addEventListener("click", fn);
+      return x;
+    };
+    foot.append(
+      mk("Kaydet", "primary", save),
+      mk("Vazge\xE7", "", () => {
+        editingKey = null;
+        renderLines();
+      }),
+      h("span", "spacer"),
+      mk("Repli\u011Fi sil", "", () => {
+        const n = state.takes.list(line.key).length;
+        if (n && !window.confirm(`Bu repli\u011Fin ${n} kayd\u0131 da silinecek. Geri al\u0131namaz. Silinsin mi?`)) return;
+        state.takes.list(line.key).slice().forEach((t) => state.takes.remove(line.key, t.id));
+        editingKey = null;
+        exported = null;
+        replaceRow(line, null);
+      })
+    );
+    box.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && e.target.tagName === "INPUT") save();
+    });
+    box.append(text, a.row, b.row, foot);
+    return box;
   }
   function renderTakes(line, takes) {
     const box = h("div", "takes");
@@ -1608,6 +2077,8 @@ ${t} - `;
     if (s.guide !== void 0) els.guideVolume.value = s.guide;
     if (s.preroll) els.preroll.value = s.preroll;
     if (s.beep !== void 0) els.beep.checked = s.beep;
+    if (s.asrLang) els.asrLang.value = s.asrLang;
+    els.asrModel.value = s.asrModel || (window.matchMedia("(pointer: coarse)").matches ? "base" : "turbo");
     if (s.dubOn !== void 0) els.dubOn.checked = s.dubOn;
     if (s.offset !== void 0) els.offset.value = s.offset;
     els.guideVolumeLabel.textContent = els.guideVolume.value + "%";
@@ -1618,6 +2089,8 @@ ${t} - `;
       preroll: els.preroll.value,
       beep: els.beep.checked,
       dubOn: els.dubOn.checked,
+      asrLang: els.asrLang.value,
+      asrModel: els.asrModel.value,
       offset: Number(els.offset.value) || 0
     });
   }
