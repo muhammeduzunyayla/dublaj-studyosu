@@ -454,7 +454,12 @@ textarea[readonly] { opacity: .7; }
           phase = "post";
         }
         const progress = Math.min(1, Math.max(0, (t - line.start) / (line.end - line.start)));
-        this._beepFor(phase, count);
+        const heard = t + (this._audioCtx?.outputLatency || 0);
+        const beepCount = Math.ceil(line.start - heard - 1e-6);
+        this._beepFor(
+          heard < line.start ? "pre" : heard > line.end ? "post" : "live",
+          beepCount >= 1 && beepCount <= 3 ? beepCount : null
+        );
         this.onTick({ t, phase, count, progress, line });
         if (t >= s.to || this.video.ended) {
           this.stop("ended");
@@ -566,7 +571,10 @@ textarea[readonly] { opacity: .7; }
         if (e.data && e.data.size) this.chunks.push(e.data);
       };
       await new Promise((resolve, reject) => {
-        this.rec.onstart = () => resolve();
+        this.rec.onstart = () => {
+          this.startedAt = performance.now();
+          resolve();
+        };
         this.rec.onerror = (e) => reject(e.error || new Error("Kay\u0131t ba\u015Flat\u0131lamad\u0131"));
         this.rec.start();
       });
@@ -653,7 +661,7 @@ textarea[readonly] { opacity: .7; }
   };
   function takeSegment(line, take, offsetSec2 = 0) {
     let at = Math.max(take.from, line.start - DUB_LEAD);
-    let offset = at - take.from + offsetSec2;
+    let offset = at - take.from + (take.lead || 0) + offsetSec2;
     if (offset < 0) {
       at -= offset;
       offset = 0;
@@ -1005,6 +1013,27 @@ textarea[readonly] { opacity: .7; }
     }
     return out;
   }
+  function snapStarts(lines, samples, rate) {
+    const lv = levels(samples, rate);
+    return lines.map((l, i) => {
+      const s = Math.round(l.start / WIN);
+      const e = Math.min(lv.length, Math.max(s + 5, Math.round(l.end / WIN)));
+      const loud = Array.from(lv.slice(s, e)).sort((a, b) => a - b);
+      const limit = Math.max(3e-3, (loud[Math.floor(loud.length * 0.75)] || 0) * 0.15);
+      const floor = Math.max(0, i ? lines[i - 1].end : 0, l.start - 0.45);
+      let k = s;
+      let quiet = 0;
+      let onset = s;
+      while (k > 0 && (k - 1) * WIN >= floor && quiet < 3) {
+        k--;
+        if (lv[k] >= limit) {
+          onset = k;
+          quiet = 0;
+        } else quiet++;
+      }
+      return { ...l, start: Math.min(l.start, Math.max(floor, onset * WIN)) };
+    });
+  }
   function lineToText({ start, end, text }) {
     let a = formatTime(start);
     let b = formatTime(end);
@@ -1148,7 +1177,7 @@ textarea[readonly] { opacity: .7; }
           for (const c of chunks) {
             words.push({ text: c.text, start: p.start + c.timestamp[0], end: Math.min(p.end, p.start + (c.timestamp[1] ?? c.timestamp[0])) });
           }
-          lines = wordsToLines(words);
+          lines = snapStarts(wordsToLines(words), audio, RATE);
           onLines(lines);
         }
         return lines;
@@ -1317,7 +1346,6 @@ textarea[readonly] { opacity: .7; }
   var currentFile = null;
   var retriedAsMp4 = false;
   var playCtx = null;
-  var playSource = null;
   var captionKey = null;
   function getPlayCtx() {
     playCtx = playCtx || new (window.AudioContext || window.webkitAudioContext)();
@@ -1483,24 +1511,27 @@ textarea[readonly] { opacity: .7; }
   }
   function updateDub(t) {
     const v = els.video;
-    const on = state.mode === "idle" && state.hasVideo && els.dubOn.checked && !v.paused && !v.seeking && !v.ended && v.readyState >= 3;
+    const review = state.mode === "review" ? player.session?.line : null;
+    const on = (review || state.mode === "idle" && els.dubOn.checked) && state.hasVideo && !v.paused && !v.seeking && !v.ended && v.readyState >= 3;
     if (!on) {
       if (dubActive.size) stopDub();
       if (ducked) {
         ducked = false;
-        if (state.mode === "idle") setGuide(guideLevel());
+        if (state.mode === "idle" || state.mode === "review") setGuide(guideLevel());
       }
       return;
     }
-    const offset = (Number(els.offset.value) || 0) / 1e3;
+    const offset = offsetSec();
+    const late = playCtx?.outputLatency || 0;
     let inLine = false;
-    for (const line of state.lines) {
+    for (const line of review ? [review] : state.lines) {
       const take = takeOf(line);
       if (!take?.buffer) continue;
       if (t >= line.start && t < line.end) inLine = true;
       const seg = takeSegment(line, take, offset);
       if (!seg || t < seg.at || t >= seg.at + seg.duration || dubActive.has(take)) continue;
-      const skip = t - seg.at;
+      const skip = t - seg.at + late;
+      if (skip >= seg.duration) continue;
       const src = playCtx.createBufferSource();
       src.buffer = take.buffer;
       src.connect(playCtx.destination);
@@ -1823,7 +1854,26 @@ ${t} - `;
     const r = els.timeline.getBoundingClientRect();
     els.video.currentTime = Math.min(dur, Math.max(0, (e.clientX - r.left) / r.width * dur));
   });
+  var leadSamples = [];
+  function measureLead(t) {
+    const s = player.session;
+    if (!s || t <= s.from + 0.2 || leadSamples.length >= 200) return;
+    leadSamples.push((performance.now() - mic.startedAt) / 1e3 - (t - s.from));
+  }
+  function takeLead() {
+    const v = leadSamples.sort((a, b) => a - b);
+    const m = v[Math.floor(v.length / 2)] || 0;
+    return m > 0 && m < 3 ? m : 0;
+  }
+  function wordEnds(words) {
+    const w = words.map((x) => x.length + 1.5);
+    const sum = w.reduce((a, b) => a + b, 0);
+    let acc = 0;
+    return w.map((x) => (acc += x) / sum);
+  }
+  var captionEnds = [];
   function handleTick({ t, phase, count, progress, line }) {
+    if (state.mode === "record") measureLead(t);
     if (phase === "pre" && count) {
       els.countdown.textContent = String(count);
       els.countdown.classList.remove("go");
@@ -1835,6 +1885,7 @@ ${t} - `;
     }
     if (captionKey !== line.key) {
       captionKey = line.key;
+      captionEnds = wordEnds(line.words);
       const box = h("span", "box");
       line.words.forEach((w, i) => {
         if (i) box.append(" ");
@@ -1844,8 +1895,7 @@ ${t} - `;
     }
     els.caption.classList.toggle("recording", state.mode === "record");
     const spans = els.caption.querySelectorAll(".w");
-    const n = spans.length;
-    spans.forEach((s, i) => s.classList.toggle("done", progress > 0 && i < progress * n + 1e-4));
+    spans.forEach((s, i) => s.classList.toggle("done", progress > 0 && progress >= (i ? captionEnds[i - 1] : 0)));
   }
   function clearOverlays() {
     els.countdown.textContent = "";
@@ -1883,6 +1933,7 @@ ${t} - `;
       return;
     }
     setStatus("Kay\u0131t ba\u015Flad\u0131\u2026 Durdurursan kay\u0131t iptal olur.");
+    leadSamples = [];
     await startSession("record", line, playOpts({ beforePlay: () => mic.start() }));
     if (!player.active && mic.rec && mic.rec.state === "recording") await mic.cancel();
   }
@@ -1890,7 +1941,6 @@ ${t} - `;
     const take = takeOf(line);
     if (!take || state.mode !== "idle" || !requireVideo()) return;
     setStatus("Kayd\u0131n videoyla birlikte \xE7al\u0131yor." + (guideLevel() === 0 ? " (Orijinal ses kapal\u0131; duymak i\xE7in Ayarlar'dan a\xE7.)" : ""));
-    const offsetMs = Number(els.offset.value) || 0;
     setAudioMode("playback");
     getPlayCtx();
     await playCtx.resume();
@@ -1900,19 +1950,7 @@ ${t} - `;
       setStatus("Kay\u0131t \xE7\xF6z\xFClemedi.", "error");
       return;
     }
-    startSession("review", line, {
-      from: take.from,
-      to: take.to,
-      beep: false,
-      afterPlay: () => {
-        const src = playCtx.createBufferSource();
-        src.buffer = take.buffer;
-        src.connect(playCtx.destination);
-        const when = playCtx.currentTime + Math.max(0, -offsetMs / 1e3);
-        src.start(when, Math.max(0, offsetMs / 1e3));
-        playSource = src;
-      }
-    });
+    startSession("review", line, { from: Math.max(0, line.start - 2), to: take.to, beep: false });
   }
   function listenOriginal(line) {
     if (state.mode !== "idle" || !requireVideo()) return;
@@ -1924,13 +1962,7 @@ ${t} - `;
   async function handleStop(reason, session) {
     const mode = state.mode;
     clearOverlays();
-    if (playSource) {
-      try {
-        playSource.stop();
-      } catch {
-      }
-      playSource = null;
-    }
+    stopDub();
     if (mode === "record") {
       if (reason === "ended") {
         const blob = await mic.stop();
@@ -1948,7 +1980,7 @@ ${t} - `;
     setMode("idle");
   }
   function saveTake(session, blob) {
-    const take = state.takes.add(session.line, { blob, from: session.from, to: session.to, createdAt: Date.now(), buffer: null });
+    const take = state.takes.add(session.line, { blob, from: session.from, to: session.to, lead: takeLead(), createdAt: Date.now(), buffer: null });
     exported = null;
     decodeTake(take).catch(() => setStatus("Kay\u0131t al\u0131nd\u0131 ama ses \xE7\xF6z\xFClemedi, tekrar kaydet.", "error"));
     setStatus("Kay\u0131t " + take.no + ' al\u0131nd\u0131 ve se\xE7ildi. "\u{1F3A7} Dinle" bu repli\u011Fi, "\u25B6 Oynat" videoyu b\xFCt\xFCn kay\u0131tlar\u0131nla \xE7alar.', "ok");
@@ -1983,7 +2015,7 @@ ${t} - `;
   async function downloadTake(line, take) {
     try {
       await decodeTake(take);
-      const from = Math.max(take.from, line.start - 0.3);
+      const from = Math.max(take.from, line.start - DUB_LEAD);
       const wav = await renderWav([{ line, take }], { from, to: take.to, offsetSec: offsetSec() });
       const no = state.lines.indexOf(line) + 1;
       await saveFile(wav, `${baseName()} - replik ${no} - kayit ${take.no}.wav`);
