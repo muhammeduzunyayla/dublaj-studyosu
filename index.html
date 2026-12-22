@@ -191,6 +191,11 @@ textarea[readonly] { opacity: .7; }
 body.busy .serial .btn { opacity: .45; pointer-events: none; }
 .caption .next { display: block; margin-top: 6px; font-size: clamp(13px, 1.7vw, 18px); color: rgba(255,255,255,.8); text-shadow: 0 1px 4px #000, 0 0 10px #000; }
 
+#sepFill { height: 100%; width: 0; background: var(--accent); transition: width .2s; }
+#sepStatus.error { color: var(--rec); }
+#sepStatus.ok { color: var(--ok); }
+.duck { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); flex-wrap: wrap; }
+
 </style>
 </head>
 <body>
@@ -229,6 +234,19 @@ body.busy .serial .btn { opacity: .45; pointer-events: none; }
 
       <div id="status" class="status" role="status"></div>
       <pre id="diag" class="diag" hidden></pre>
+
+      <section class="export" id="bedBox">
+        <h2 class="list-title">Arka plan müziği</h2>
+        <div class="export-row">
+          <button id="btnSep" class="btn" type="button">🎼 Arka planı ayır</button>
+          <label class="duck">Repliğimde orijinal konuşma
+            <input type="range" id="duck" min="0" max="50" step="5" value="0">
+            <span id="duckLabel" class="mono">0%</span>
+          </label>
+        </div>
+        <div id="sepProgress" class="progress" hidden><div id="sepFill"></div></div>
+        <p id="sepStatus" class="hint" role="status"></p>
+      </section>
 
       <section class="export" id="exportBox" hidden>
         <h2 class="list-title">Dışa aktar</h2>
@@ -804,7 +822,7 @@ body.busy .serial .btn { opacity: .45; pointer-events: none; }
       check();
     });
   }
-  function exportVideo({ url, ctx, canvas, host, plan, guide, onProgress = () => {
+  function exportVideo({ url, ctx, canvas, host, plan, guide, duck = 0, stems = null, onProgress = () => {
   }, onStep = () => {
   } }) {
     const CANCEL = Symbol("cancel");
@@ -923,13 +941,39 @@ body.busy .serial .btn { opacity: .45; pointer-events: none; }
         }
         const t0 = ctx.currentTime - v.currentTime;
         const now = ctx.currentTime;
-        orig.gain.setValueAtTime(guide, now);
+        let talk = orig.gain;
+        let full = guide;
+        if (stems) {
+          const master2 = ctx.createGain();
+          master2.gain.value = guide;
+          master2.connect(mix);
+          const speech = ctx.createGain();
+          speech.connect(master2);
+          talk = speech.gain;
+          full = 1;
+          for (const [buffer, dest] of [[stems.music, master2], [stems.speech, speech]]) {
+            const src = ctx.createBufferSource();
+            src.buffer = buffer;
+            src.connect(dest);
+            src.start(now, Math.max(0, now - t0));
+            sources.push(src);
+          }
+        }
+        talk.setValueAtTime(full, now);
+        let quietUntil = 0;
         for (const { line, take } of items) {
           const s = takeSegment(line, take, offsetSec2);
           if (!s || s.at < from - 0.01 || s.at >= to) continue;
           sources.push(schedule(ctx, mix, take.buffer, Math.max(now, t0 + s.at), s.offset, s.duration));
-          orig.gain.setValueAtTime(0, Math.max(now, t0 + line.start));
-          orig.gain.setValueAtTime(guide, Math.max(now, t0 + line.end));
+          const a = Math.max(now, t0 + line.start);
+          const b = t0 + line.end;
+          if (a - 0.06 > quietUntil) {
+            talk.setValueAtTime(full, Math.max(now, a - 0.06));
+            talk.linearRampToValueAtTime(full * duck, a);
+          } else talk.cancelScheduledValues(quietUntil - 1e-3);
+          talk.setValueAtTime(full * duck, b);
+          talk.linearRampToValueAtTime(full, b + 0.1);
+          quietUntil = b;
         }
         onStep("");
         const played = new Promise((resolve, reject) => {
@@ -1243,6 +1287,254 @@ body.busy .serial .btn { opacity: .45; pointer-events: none; }
     }
   };
 
+  // src/core/separate.js
+  var ORT = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/";
+  var DEMUCS = "https://cdn.jsdelivr.net/npm/demucs-web@1.0.2/src/index.js";
+  var MODEL = "https://huggingface.co/timcsy/demucs-web-onnx/resolve/main/htdemucs_embedded.onnx";
+  var RATE2 = 44100;
+  var MAX_MINUTES = 15;
+  function workerMain2() {
+    let ort;
+    let dem;
+    let session;
+    let device;
+    const post = (m, t) => self.postMessage(m, t || []);
+    async function fetchModel(url) {
+      let cache = null;
+      try {
+        cache = await caches.open("dublaj-demucs-v1");
+        const hit = await cache.match(url);
+        if (hit) return await hit.arrayBuffer();
+      } catch {
+      }
+      const res = await fetch(url);
+      if (!res.ok) throw new Error("model indirilemedi (" + res.status + ")");
+      const total = Number(res.headers.get("Content-Length")) || 172e6;
+      const reader = res.body.getReader();
+      const parts = [];
+      let loaded = 0;
+      for (; ; ) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        parts.push(value);
+        loaded += value.length;
+        post({ type: "download", loaded, total: Math.max(total, loaded) });
+      }
+      const blob = new Blob(parts);
+      try {
+        await cache?.put(url, new Response(blob));
+      } catch {
+      }
+      return blob.arrayBuffer();
+    }
+    async function load(d) {
+      ort = await import(d.ort + "ort.webgpu.min.mjs");
+      ort.env.wasm.wasmPaths = d.ort;
+      dem = await import(d.demucs);
+      const buf = await fetchModel(d.model);
+      post({ type: "opening" });
+      const make = (ep) => ort.InferenceSession.create(buf, { executionProviders: [ep], graphOptimizationLevel: "basic" });
+      let gpu = false;
+      try {
+        gpu = !!(self.navigator.gpu && await self.navigator.gpu.requestAdapter());
+      } catch {
+      }
+      try {
+        device = gpu ? "webgpu" : "wasm";
+        session = await make(device);
+      } catch (err) {
+        if (device === "wasm") throw err;
+        device = "wasm";
+        session = await make(device);
+      }
+    }
+    async function run(left, right) {
+      const { TRAINING_SAMPLES: N, MODEL_SPEC_BINS: B, MODEL_SPEC_FRAMES: F } = dem.CONSTANTS;
+      const len = left.length;
+      let mean = 0;
+      let sq = 0;
+      for (let i = 0; i < len; i++) mean += (left[i] + right[i]) / 2;
+      mean /= len;
+      for (let i = 0; i < len; i++) sq += ((left[i] + right[i]) / 2 - mean) ** 2;
+      const std = Math.sqrt(sq / len) + 1e-6;
+      const stride = Math.floor(N * 0.75);
+      const count = Math.max(1, Math.ceil((len - N) / stride) + 1);
+      const out = [new Float32Array(len), new Float32Array(len)];
+      const weight = new Float32Array(len);
+      for (let s = 0; s < count; s++) {
+        post({ type: "progress", done: s, of: count });
+        const start = s * stride;
+        const n = Math.min(N, len - start);
+        const l = new Float32Array(N);
+        const r = new Float32Array(N);
+        let peak = 0;
+        for (let i = 0; i < n; i++) {
+          l[i] = (left[start + i] - mean) / std;
+          r[i] = (right[start + i] - mean) / std;
+          peak = Math.max(peak, Math.abs(left[start + i]), Math.abs(right[start + i]));
+        }
+        let voc = null;
+        if (peak > 1e-4) {
+          const inp = dem.prepareModelInput(l, r);
+          const feeds = { [session.inputNames[0]]: new ort.Tensor("float32", inp.waveform, [1, 2, N]) };
+          if (session.inputNames.length > 1) feeds[session.inputNames[1]] = new ort.Tensor("float32", inp.magSpec, [1, 4, B, F]);
+          const res = await session.run(feeds);
+          let time = null;
+          let freq = null;
+          for (const k of session.outputNames) {
+            const t = res[k];
+            if (t.dims.length === 4 && t.dims[2] === 2) time = t.data;
+            else if (t.dims.length === 5 && t.dims[2] === 4) freq = t.data;
+          }
+          if (!time) throw new Error("model beklenen \xE7\u0131kt\u0131y\u0131 vermedi");
+          const V = 3;
+          voc = [time.slice(V * 2 * N, (V * 2 + 1) * N), time.slice((V * 2 + 1) * N, (V * 2 + 2) * N)];
+          if (freq) {
+            const S = B * F;
+            const part = (c) => freq.slice((V * 4 + c) * S, (V * 4 + c + 1) * S);
+            const w = dem.standaloneIspec({ leftReal: part(0), leftImag: part(1), rightReal: part(2), rightImag: part(3) }, N);
+            for (let i = 0; i < N; i++) {
+              voc[0][i] += w.left[i] || 0;
+              voc[1][i] += w.right[i] || 0;
+            }
+          }
+        }
+        for (let i = 0; i < n; i++) {
+          const w = Math.min(1, (i + 1) / (N * 0.25), (n - i) / (N * 0.25));
+          weight[start + i] += w;
+          if (voc) {
+            out[0][start + i] += voc[0][i] * w * std;
+            out[1][start + i] += voc[1][i] * w * std;
+          }
+        }
+      }
+      for (let i = 0; i < len; i++) {
+        out[0][i] /= weight[i] || 1;
+        out[1][i] /= weight[i] || 1;
+      }
+      return out;
+    }
+    self.onmessage = async ({ data }) => {
+      try {
+        await load(data);
+        const [l, r] = await run(data.left, data.right);
+        post({ type: "done", left: l, right: r, device }, [l.buffer, r.buffer]);
+      } catch (err) {
+        post({ type: "error", message: String(err && err.message || err) });
+      }
+    };
+  }
+  function separateFile(file, onStatus) {
+    let worker = null;
+    let abort;
+    const aborted = new Promise((_, reject) => abort = reject);
+    aborted.catch(() => {
+    });
+    const run = async () => {
+      onStatus({ step: "audio" });
+      const Ctx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+      const ctx = new Ctx(2, 1, RATE2);
+      const mix = await Promise.race([file.arrayBuffer().then((b) => ctx.decodeAudioData(b)), aborted]);
+      if (mix.duration > MAX_MINUTES * 60) throw new Error(`video ${MAX_MINUTES} dakikadan uzun, belle\u011Fe s\u0131\u011Fmaz; sahneyi k\u0131rp\u0131p dene`);
+      const L = mix.getChannelData(0);
+      const R = mix.numberOfChannels > 1 ? mix.getChannelData(1) : L;
+      onStatus({ step: "model" });
+      const url = URL.createObjectURL(new Blob([`(${workerMain2})()`], { type: "text/javascript" }));
+      worker = new Worker(url);
+      const res = await Promise.race([
+        aborted,
+        new Promise((resolve, reject) => {
+          worker.onerror = (e) => reject(new Error(e.message || "ay\u0131rma ba\u015Flat\u0131lamad\u0131 (internet ba\u011Flant\u0131s\u0131n\u0131 kontrol et)"));
+          worker.onmessage = ({ data }) => {
+            if (data.type === "done") resolve(data);
+            else if (data.type === "error") reject(new Error(data.message));
+            else onStatus({ step: data.type, ...data });
+          };
+          const left = L.slice();
+          const right = R.slice();
+          worker.postMessage({ ort: ORT, demucs: DEMUCS, model: MODEL, left, right }, [left.buffer, right.buffer]);
+        })
+      ]);
+      URL.revokeObjectURL(url);
+      const speech = ctx.createBuffer(2, L.length, RATE2);
+      const music = ctx.createBuffer(2, L.length, RATE2);
+      [[L, res.left], [R, res.right]].forEach(([orig, voc], c) => {
+        speech.copyToChannel(voc, c);
+        const m = music.getChannelData(c);
+        for (let i = 0; i < orig.length; i++) m[i] = orig[i] - voc[i];
+      });
+      return { music, speech, device: res.device };
+    };
+    return {
+      done: run().finally(() => worker?.terminate()),
+      cancel: () => abort(Object.assign(new Error("iptal"), { cancelled: true }))
+    };
+  }
+
+  // src/core/bed.js
+  var Bed = class {
+    constructor(ctx, { music, speech }) {
+      this.ctx = ctx;
+      this.stems = { music, speech };
+      this.master = ctx.createGain();
+      this.master.connect(ctx.destination);
+      this.speechGain = ctx.createGain();
+      this.speechGain.connect(this.master);
+      this._src = null;
+      this._off = 0;
+      this._lastT = -1;
+    }
+    setMaster(v) {
+      this.master.gain.setTargetAtTime(v, this.ctx.currentTime, 0.02);
+    }
+    setSpeech(v) {
+      if (v === this._speech) return;
+      this._speech = v;
+      this.speechGain.gain.setTargetAtTime(v, this.ctx.currentTime, 0.03);
+    }
+    /** Her karede cagrilir. Video ilerliyorsa calar, kayarsa yeniden hizalar. */
+    update(t, playing) {
+      if (!playing) {
+        this.stop();
+        this._lastT = -1;
+        return;
+      }
+      const moving = this._lastT >= 0 && t > this._lastT;
+      this._lastT = t;
+      const want = t + (this.ctx.outputLatency || 0);
+      if (this._src) {
+        const drift = this._pos + (this.ctx.currentTime - this._at) - want;
+        this._off = Math.abs(drift) > 0.06 ? this._off + 1 : 0;
+        if (this._off < 4) return;
+        this.stop();
+      } else if (!moving) return;
+      if (want >= this.stems.music.duration) return;
+      this._at = this.ctx.currentTime + 5e-3;
+      this._pos = want + 5e-3;
+      this._off = 0;
+      this._src = [[this.stems.music, this.master], [this.stems.speech, this.speechGain]].map(([buffer, dest]) => {
+        const s = this.ctx.createBufferSource();
+        s.buffer = buffer;
+        s.connect(dest);
+        s.start(this._at, this._pos);
+        return s;
+      });
+    }
+    stop() {
+      this._src?.forEach((s) => {
+        try {
+          s.stop();
+        } catch {
+        }
+      });
+      this._src = null;
+    }
+    dispose() {
+      this.stop();
+      this.master.disconnect();
+    }
+  };
+
   // src/platform/web.js
   async function getMicStream() {
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -1361,6 +1653,12 @@ body.busy .serial .btn { opacity: .45; pointer-events: none; }
     asrProgress: $("asrProgress"),
     asrFill: $("asrFill"),
     asrStatus: $("asrStatus"),
+    btnSep: $("btnSep"),
+    sepProgress: $("sepProgress"),
+    sepFill: $("sepFill"),
+    sepStatus: $("sepStatus"),
+    duck: $("duck"),
+    duckLabel: $("duckLabel"),
     serialBox: $("serialBox"),
     serialFrom: $("serialFrom"),
     btnSerialRec: $("btnSerialRec"),
@@ -1417,9 +1715,40 @@ body.busy .serial .btn { opacity: .45; pointer-events: none; }
   function guideLevel() {
     return Number(els.guideVolume.value) / 100;
   }
+  var canSetVolume = (() => {
+    const v = document.createElement("video");
+    v.volume = 0.5;
+    return v.volume === 0.5;
+  })();
+  var bed = null;
+  var master = 0.5;
+  var duckNow = 1;
+  var duckLevel = () => Number(els.duck.value) / 100;
   function setGuide(v) {
-    els.video.muted = v <= 0;
-    els.video.volume = Math.min(1, Math.max(0, v));
+    master = Math.min(1, Math.max(0, v));
+    applyVolume();
+  }
+  function applyVolume() {
+    const v = els.video;
+    if (bed) {
+      v.muted = true;
+      bed.setMaster(master);
+      return;
+    }
+    const level = master * duckNow;
+    v.muted = level <= 1e-3 || !canSetVolume && duckNow < 0.5;
+    v.volume = level;
+  }
+  function setDuck(target, instant = false) {
+    if (bed) {
+      duckNow = 1;
+      bed.setSpeech(target);
+      return;
+    }
+    if (duckNow === target) return;
+    const step = 1 / 7;
+    duckNow = instant || Math.abs(target - duckNow) <= step ? target : duckNow + Math.sign(target - duckNow) * step;
+    applyVolume();
   }
   function selectedLine() {
     return state.lines.find((l) => l.key === state.selectedKey) || null;
@@ -1454,6 +1783,11 @@ body.busy .serial .btn { opacity: .45; pointer-events: none; }
     }
     player.stop("user");
     exportJob?.cancel();
+    sepJob?.cancel();
+    bed?.dispose();
+    bed = null;
+    sepStatus(SEP_HINT);
+    els.btnSep.textContent = SEP_LABEL;
     if (asrRunning) transcriber.cancel();
     editingKey = null;
     state.takes.clear();
@@ -1543,12 +1877,11 @@ body.busy .serial .btn { opacity: .45; pointer-events: none; }
   els.btnPlayPause.addEventListener("click", () => {
     if (state.mode !== "idle") return stopAll();
     if (els.video.paused) {
-      if (state.takes.size) getPlayCtx().resume();
+      if (state.takes.size || bed) getPlayCtx().resume();
       els.video.play();
     } else els.video.pause();
   });
   var dubActive = /* @__PURE__ */ new Map();
-  var ducked = false;
   async function decodeTake(take) {
     if (!take.buffer) take.buffer = await getPlayCtx().decodeAudioData(await take.blob.arrayBuffer());
     return take.buffer;
@@ -1568,10 +1901,7 @@ body.busy .serial .btn { opacity: .45; pointer-events: none; }
     const on = (review || state.mode === "idle" && els.dubOn.checked) && state.hasVideo && !v.paused && !v.seeking && !v.ended && v.readyState >= 3;
     if (!on) {
       if (dubActive.size) stopDub();
-      if (ducked) {
-        ducked = false;
-        if (state.mode === "idle" || state.mode === "review") setGuide(guideLevel());
-      }
+      setDuck(1, v.paused);
       return;
     }
     const offset = offsetSec();
@@ -1592,10 +1922,11 @@ body.busy .serial .btn { opacity: .45; pointer-events: none; }
       dubActive.set(take, src);
     }
     for (const take of dubActive.keys()) if (t >= take.to) dubActive.delete(take);
-    if (inLine !== ducked) {
-      ducked = inLine;
-      setGuide(inLine ? 0 : guideLevel());
-    }
+    setDuck(inLine ? duckLevel() : 1);
+  }
+  function updateBed(t) {
+    const v = els.video;
+    bed?.update(t, state.mode !== "export" && state.hasVideo && !v.paused && !v.seeking && !v.ended && v.readyState >= 3);
   }
   els.video.addEventListener("seeking", stopDub);
   var parseTimer = 0;
@@ -1636,6 +1967,75 @@ ${t} - `;
     ta.dispatchEvent(new Event("input"));
   }
   els.btnStamp.addEventListener("click", stampTime);
+  var SEP_LABEL = "\u{1F3BC} Arka plan\u0131 ay\u0131r";
+  var SEP_HINT = "Orijinal konu\u015Fmay\u0131 m\xFCzikten ay\u0131r\u0131r: senin repli\u011Finde m\xFCzik kesilmeden s\xFCrer. \u0130lk kullan\u0131mda yakla\u015F\u0131k 170 MB model iner. Ay\u0131rmadan da %15 gibi bir seviye se\xE7ersen m\xFCzik tamamen kesilmez.";
+  var sepJob = null;
+  function sepStatus(msg, kind = "", progress = null) {
+    els.sepStatus.textContent = msg;
+    els.sepStatus.className = "hint " + kind;
+    els.sepProgress.hidden = progress === null;
+    if (progress !== null) els.sepFill.style.width = Math.round(progress * 100) + "%";
+  }
+  els.btnSep.addEventListener("click", async () => {
+    if (sepJob) return sepJob.cancel();
+    if (!state.hasVideo) return sepStatus("\xD6nce bir video se\xE7.", "error");
+    if (state.mode !== "idle") return;
+    if (bed) {
+      bed.dispose();
+      bed = null;
+      exported = null;
+      applyVolume();
+      els.btnSep.textContent = SEP_LABEL;
+      renderLines();
+      return sepStatus("Ay\u0131rma kapat\u0131ld\u0131, orijinal ses oldu\u011Fu gibi \xE7al\u0131yor.");
+    }
+    if (asrRunning) return sepStatus("\xD6nce replik \xE7\u0131karma bitsin.", "error");
+    getPlayCtx().resume();
+    els.btnSep.textContent = "\u25A0 Durdur";
+    const file = currentFile;
+    const t0 = performance.now();
+    let started = 0;
+    const release = await keepAwake();
+    const job = separateFile(file, (s) => {
+      if (s.step === "audio") sepStatus("Videonun sesi okunuyor\u2026", "", 0);
+      if (s.step === "model") sepStatus("Model haz\u0131rlan\u0131yor\u2026", "", 0);
+      if (s.step === "download") sepStatus(`Model iniyor (bir kerelik): ${mb(s.loaded)} / ${mb(s.total)} MB`, "", s.loaded / s.total);
+      if (s.step === "opening") sepStatus("Model a\xE7\u0131l\u0131yor\u2026", "", 1);
+      if (s.step === "progress") {
+        if (s.done === 1) started = performance.now();
+        const left = s.done > 1 ? (performance.now() - started) / (s.done - 1) * (s.of - s.done) / 1e3 : 0;
+        sepStatus(`Ses ayr\u0131l\u0131yor\u2026 %${Math.round(s.done / s.of * 100)}` + (left > 3 ? ` (yakla\u015F\u0131k ${Math.ceil(left)} sn kald\u0131)` : ""), "", s.done / s.of);
+      }
+    });
+    sepJob = job;
+    try {
+      const stems = await job.done;
+      if (file !== currentFile) return;
+      els.video.pause();
+      bed = new Bed(getPlayCtx(), stems);
+      exported = null;
+      duckNow = 1;
+      applyVolume();
+      renderLines();
+      els.btnSep.textContent = "\u21A9 Ay\u0131rmay\u0131 kapat";
+      sepStatus(`Ayr\u0131ld\u0131 (${Math.round((performance.now() - t0) / 1e3)} sn${stems.device === "wasm" ? ", ekran kart\u0131 kullan\u0131lamad\u0131" : ""}). Kay\u0131tl\u0131 repliklerinde m\xFCzik art\u0131k kesilmiyor. Oynat ile dinle.`, "ok");
+    } catch (err) {
+      if (file === currentFile) {
+        els.btnSep.textContent = SEP_LABEL;
+        if (err.cancelled) sepStatus("Durduruldu.");
+        else sepStatus("Ayr\u0131lamad\u0131: " + (err?.message || err), "error");
+      }
+    } finally {
+      if (sepJob === job) sepJob = null;
+      release();
+    }
+  });
+  els.duck.addEventListener("input", () => {
+    els.duckLabel.textContent = els.duck.value + "%";
+    exported = null;
+    els.exportReady.hidden = true;
+    saveSettings();
+  });
   var transcriber = new Transcriber();
   var asrRunning = false;
   function asrStatus(msg, kind = "", progress = null) {
@@ -1649,6 +2049,7 @@ ${t} - `;
     if (asrRunning) return transcriber.cancel();
     if (!requireVideo()) return asrStatus("\xD6nce bir video se\xE7.", "error");
     if (state.mode !== "idle") return;
+    if (sepJob) return asrStatus("\xD6nce arka plan ay\u0131rma bitsin.", "error");
     const before = els.scriptText.value;
     if (before.trim() && before !== SAMPLE_SCRIPT) {
       const extra = state.takes.size ? " Kay\u0131tl\u0131 repliklerin e\u015Fle\u015Fmeyebilir; \xF6nemli kay\u0131tlar\u0131n\u0131 \xF6nce indir." : "";
@@ -1970,6 +2371,7 @@ ${t} - `;
   }
   async function startSession(mode, line, opts, guide = guideLevel()) {
     const serial = Array.isArray(line);
+    if (bed) getPlayCtx().resume();
     setMode(mode);
     setGuide(guide);
     try {
@@ -2161,6 +2563,8 @@ ${t} - `;
         canvas: els.exportCanvas,
         host: els.wrap,
         guide: guideLevel(),
+        duck: duckLevel(),
+        stems: bed?.stems || null,
         onStep: (name) => name && setStatus(`Haz\u0131rlan\u0131yor: ${name}\u2026`),
         onProgress: (p) => setStatus(`Video haz\u0131rlan\u0131yor\u2026 %${Math.round(p * 100)} (Durdur: iptal)`)
       });
@@ -2220,6 +2624,8 @@ ${t} - `;
     if (s.beep !== void 0) els.beep.checked = s.beep;
     if (s.asrLang) els.asrLang.value = s.asrLang;
     els.asrModel.value = s.asrModel || (window.matchMedia("(pointer: coarse)").matches ? "base" : "turbo");
+    if (s.duck !== void 0) els.duck.value = s.duck;
+    els.duckLabel.textContent = els.duck.value + "%";
     if (s.dubOn !== void 0) els.dubOn.checked = s.dubOn;
     if (s.offset !== void 0) els.offset.value = s.offset;
     els.guideVolumeLabel.textContent = els.guideVolume.value + "%";
@@ -2230,6 +2636,7 @@ ${t} - `;
       preroll: els.preroll.value,
       beep: els.beep.checked,
       dubOn: els.dubOn.checked,
+      duck: Number(els.duck.value),
       asrLang: els.asrLang.value,
       asrModel: els.asrModel.value,
       offset: Number(els.offset.value) || 0
@@ -2237,7 +2644,7 @@ ${t} - `;
   }
   els.guideVolume.addEventListener("input", () => {
     els.guideVolumeLabel.textContent = els.guideVolume.value + "%";
-    if (state.mode !== "original" && !ducked) setGuide(guideLevel());
+    if (state.mode !== "original") setGuide(guideLevel());
     saveSettings();
   });
   [els.preroll, els.beep, els.dubOn, els.offset].forEach((e) => e.addEventListener("change", saveSettings));
@@ -2278,16 +2685,20 @@ ${t} - `;
     els.timeLabel.textContent = `${formatTime(t)} / ${formatTime(Number.isFinite(dur) ? dur : 0)}`;
     els.playhead.style.left = Number.isFinite(dur) && dur > 0 ? t / dur * 100 + "%" : "0%";
     els.meterFill.style.width = mic.ready ? Math.round(mic.getLevel() * 100) + "%" : "0%";
+    updateBed(t);
     updateDub(t);
     requestAnimationFrame(frame);
   }
   setAudioMode("playback");
+  sepStatus(SEP_HINT);
   loadSettings();
   els.scriptText.value = storage.get("script", SAMPLE_SCRIPT);
   applyScript();
   syncTransport();
   frame();
-  window.__dublaj = { state, player, mic, dubActive };
+  window.__dublaj = { state, player, mic, dubActive, get bed() {
+    return bed;
+  } };
 })();
 
 </script>
