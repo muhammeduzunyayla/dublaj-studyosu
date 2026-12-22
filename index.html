@@ -208,11 +208,28 @@ body.busy .serial .btn { opacity: .45; pointer-events: none; }
 .fit.long { color: #ff7d89; }
 .line .meta { flex-wrap: wrap; }
 
+#btnCheckAll[hidden] { display: none; }
+.analysis { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 10px; cursor: default; }
+.analysis canvas { width: 100%; display: block; background: var(--bg); border-radius: 8px; }
+.analysis .cap { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--muted); margin: 8px 0 4px; }
+.analysis .cap i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 5px; }
+.notes { list-style: none; margin: 10px 0; padding: 0; font-size: 14px; display: grid; gap: 4px; }
+.notes .ok::before { content: "✓ "; color: var(--ok); }
+.notes .warn::before { content: "● "; color: var(--warn); }
+.notes .bad::before { content: "✕ "; color: #ff7d89; }
+.words { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; font-size: 15px; }
+.words span { padding: 2px 8px; border-radius: 6px; background: var(--panel-2); }
+.words .ok { color: var(--ok); }
+.words .diff { color: var(--warn); }
+.words .missing { color: #ff7d89; text-decoration: line-through; }
+.words .extra { color: var(--muted); font-style: italic; }
+.words small { color: var(--muted); }
+
 </style>
 </head>
 <body>
   <header class="topbar">
-    <h1>Dublaj Stüdyosu <small>Aşama 4</small></h1>
+    <h1>Dublaj Stüdyosu <small>Aşama 5</small></h1>
     <div class="topbar-actions">
       <span id="videoName" class="muted"></span>
       <label class="btn primary" for="videoInput">Video seç</label>
@@ -352,6 +369,7 @@ body.busy .serial .btn { opacity: .45; pointer-events: none; }
         <div class="export-row">
           <button id="btnSerialRec" class="btn rec" type="button">● Seri kayıt</button>
           <button id="btnSerialPlay" class="btn" type="button">▶ Seri prova</button>
+          <button id="btnCheckAll" class="btn" type="button" hidden>📊 Zamanlamayı kontrol et</button>
         </div>
         <p class="hint">Video akarken replikleri arka arkaya oku, hepsi kendi yerine kaydolur. <b id="serialFrom"></b> Durdurursan o ana kadar bitirdiklerin kalır.</p>
       </div>
@@ -1274,19 +1292,7 @@ body.busy .serial .btn { opacity: .45; pointer-events: none; }
         const audio = await Promise.race([extractAudio(file), guard]);
         const parts = splitAudio(audio, RATE);
         if (!parts.length) return [];
-        if (this._model !== model) {
-          this._worker?.terminate();
-          this._worker = createWorker();
-          onStatus({ step: "model" });
-          const { device } = await this._call(
-            { type: "load", lib: LIB, model: MODELS[model] },
-            [],
-            "ready",
-            (m) => onStatus({ step: "download", loaded: m.loaded, total: m.total })
-          );
-          this.device = device;
-          this._model = model;
-        }
+        await this._ensure(model, onStatus);
         const words = [];
         let lines = [];
         for (let i = 0; i < parts.length; i++) {
@@ -1308,11 +1314,271 @@ body.busy .serial .btn { opacity: .45; pointer-events: none; }
         this._reject = null;
       }
     }
+    async _ensure(model, onStatus) {
+      if (this._model === model) return;
+      this._worker?.terminate();
+      this._worker = createWorker();
+      this._model = null;
+      onStatus({ step: "model" });
+      const { device } = await this._call(
+        { type: "load", lib: LIB, model: MODELS[model] },
+        [],
+        "ready",
+        (m) => onStatus({ step: "download", loaded: m.loaded, total: m.total })
+      );
+      this.device = device;
+      this._model = model;
+    }
+    /** Kisa bir kaydi yaziya cevirir (diksiyon kontrolu). */
+    async clip(audio, { model, language, onStatus }) {
+      try {
+        await this._ensure(model, onStatus);
+        onStatus({ step: "listen", done: 0, of: 1 });
+        const { chunks } = await this._call({ type: "run", audio, language }, [audio.buffer], "result");
+        return chunks.map((c) => c.text).join("").trim();
+      } catch (err) {
+        if (!err.cancelled) this.cancelQuietly();
+        throw err;
+      } finally {
+        this._reject = null;
+      }
+    }
     cancelQuietly() {
       this._reject = null;
       this.cancel();
     }
   };
+
+  // src/core/adapt.js
+  var TR_VOWEL = /[aeıioöuüâîûAEIİOÖUÜÂÎÛ]/g;
+  var DIGIT = [2, 1, 2, 1, 1, 1, 2, 2, 2, 2];
+  var TENS = [0, 1, 2, 2, 1, 2, 2, 2, 2, 2];
+  function numberSyllables(n) {
+    if (n === 0) return DIGIT[0];
+    let s = 0;
+    if (n >= 1e6) {
+      s += numberSyllables(Math.floor(n / 1e6)) + 2;
+      n %= 1e6;
+    }
+    if (n >= 1e3) {
+      const k = Math.floor(n / 1e3);
+      s += (k > 1 ? numberSyllables(k) : 0) + 1;
+      n %= 1e3;
+    }
+    if (n >= 100) {
+      const y = Math.floor(n / 100);
+      s += (y > 1 ? DIGIT[y] : 0) + 1;
+      n %= 100;
+    }
+    return s + TENS[Math.floor(n / 10)] + (n % 10 ? DIGIT[n % 10] : 0);
+  }
+  function syllables(text) {
+    let s = 0;
+    const rest = String(text).replace(/\d+/g, (d) => {
+      s += d.length > 9 ? d.length * 2 : numberSyllables(Number(d));
+      return " ";
+    });
+    return s + (rest.match(TR_VOWEL) || []).length;
+  }
+  function budget(duration) {
+    return { target: Math.max(1, Math.round(duration * 5.8)), max: Math.max(2, Math.round((duration + 0.15) * 7.2)) };
+  }
+  function fit(text, duration) {
+    const count = syllables(text);
+    const { target, max } = budget(duration);
+    let level = "ok";
+    if (count > max) level = "long";
+    else if (count > target + Math.max(1, (max - target) * 0.6)) level = "tight";
+    else if (duration > 1.2 && count < target * 0.5) level = "short";
+    const label = { ok: "s\xFCreye uygun", tight: "biraz h\u0131zl\u0131", long: "\xE7ok uzun", short: "k\u0131sa kal\u0131r" }[level];
+    return { count, target, max, level, label };
+  }
+  function buildPrompt(items, { notes = "", retry = false } = {}) {
+    const rows = items.map(({ no, line }) => {
+      const d = line.end - line.start;
+      const b = budget(d);
+      let row = `${no} | ${d.toFixed(1)} sn | ${b.target} hece (en fazla ${b.max}) | ${line.original || line.text}`;
+      if (retry && line.original) row += ` | \u015Fu anki: ${line.text} (${syllables(line.text)} hece)`;
+      return row;
+    });
+    return `A\u015Fa\u011F\u0131daki film repliklerini T\xFCrk\xE7e dublaj i\xE7in uyarla.
+
+Kurallar:
+- Kelime kelime \xE7evirme; ayn\u0131 anlam\u0131 ve duyguyu T\xFCrk\xE7ede ger\xE7ekten s\xF6ylendi\u011Fi gibi ver.
+- Her replik verilen hece say\u0131s\u0131na yak\u0131n olsun, "en fazla" s\u0131n\u0131r\u0131n\u0131 ge\xE7mesin. T\xFCrk\xE7ede hece say\u0131s\u0131 = \xFCnl\xFC harf say\u0131s\u0131. Yazmadan \xF6nce say.
+- S\u0131\u011Fm\u0131yorsa anlam\u0131 koruyup k\u0131salt; s\xFCre uzunsa do\u011Fal kelimelerle doldur, uydurma bilgi ekleme.
+- M\xFCmk\xFCnse vurgulu kelime c\xFCmlede orijinaldekiyle ayn\u0131 yere gelsin; orijinal m, b, p ile bitiyorsa T\xFCrk\xE7esi de dudak kapatan bir sesle bitsin. Do\u011Fall\u0131k bundan \xF6nce gelir.
+- Sen/siz ve isimler sahne boyunca tutarl\u0131 olsun. Replikler birbirinin devam\u0131d\u0131r, ba\u011Flam\u0131 takip et.
+- Say\u0131lar\u0131 yaz\u0131yla yaz.
+- Metin otomatik konu\u015Fma tan\u0131madan geldi; bariz yanl\u0131\u015F duyulmu\u015F kelimeyi ba\u011Flamdan d\xFCzelt.
+${retry ? '- Bunlar daha \xF6nce uyarland\u0131 ama s\xFCreye oturmad\u0131. "\u015Fu anki" metni s\u0131n\u0131ra uyacak \u015Fekilde yeniden yaz.\n' : ""}${notes.trim() ? `
+Sahne hakk\u0131nda: ${notes.trim()}
+` : ""}
+Cevab\u0131 yaln\u0131zca \u015Fu bi\xE7imde ver, ba\u015Fka hi\xE7bir \u015Fey yazma:
+numara | T\xFCrk\xE7e replik
+
+Replikler (numara | s\xFCre | hedef hece | orijinal):
+${rows.join("\n")}`;
+  }
+  function parseReply(text) {
+    const out = /* @__PURE__ */ new Map();
+    for (const raw of String(text ?? "").split(/\r?\n/)) {
+      const m = raw.trim().match(/^[|*\s]*(\d{1,4})[*\s]*[|.):\-–]\s*(.+)$/);
+      if (!m) continue;
+      const cells = m[2].split("|").map((c) => c.trim()).filter(Boolean);
+      let body = cells.filter((c) => !/^[~≈]?\s*\d+([.,]\d+)?\s*(sn|saniye|hece)?(\s*\(.*\))?$/i.test(c)).at(0) || "";
+      body = body.replace(/\s*[(\[]\s*~?\d+\s*hece[^)\]]*[)\]]\s*$/i, "").replace(/^\*+|\*+$/g, "").replace(/^["“”«](.*)["“”»]$/, "$1").trim();
+      if (body) out.set(Number(m[1]), body);
+    }
+    return out;
+  }
+
+  // src/core/analyze.js
+  var HOP = 0.01;
+  var quantile = (arr, q) => {
+    const a = Array.from(arr).sort((x, y) => x - y);
+    return a.length ? a[Math.min(a.length - 1, Math.floor(a.length * q))] : 0;
+  };
+  function envelope(x, rate) {
+    const h2 = Math.round(rate * HOP);
+    const out = new Float32Array(Math.floor(x.length / h2));
+    for (let i = 0; i < out.length; i++) {
+      let s = 0;
+      for (let j = i * h2; j < (i + 1) * h2; j++) s += x[j] * x[j];
+      out[i] = Math.sqrt(s / h2);
+    }
+    return out;
+  }
+  function speechBounds(env) {
+    const peak = quantile(env, 0.97);
+    if (peak < 4e-3) return null;
+    const limit = Math.max(quantile(env, 0.1) * 2.5, peak * 0.1, 3e-3);
+    const need = 5;
+    const loud = (i) => {
+      let n = 0;
+      for (let k = i; k < i + 8 && k < env.length; k++) if (env[k] >= limit) n++;
+      return n >= need;
+    };
+    let a = 0;
+    while (a < env.length && !(env[a] >= limit && loud(a))) a++;
+    if (a >= env.length) return null;
+    let b = env.length - 1;
+    while (b > a && !(env[b] >= limit && loud(Math.max(0, b - 7)))) b--;
+    return { start: a * HOP, end: (b + 1) * HOP, limit };
+  }
+  function pitchTrack(x, rate, env, limit) {
+    const win = Math.round(rate * 0.04);
+    const minLag = Math.floor(rate / 450);
+    const maxLag = Math.ceil(rate / 70);
+    const raw = new Float32Array(env.length);
+    for (let i = 0; i < env.length; i++) {
+      const c = Math.round(i * HOP * rate);
+      if (env[i] < limit || c + win + maxLag >= x.length) continue;
+      let e0 = 0;
+      for (let k = 0; k < win; k += 2) e0 += x[c + k] ** 2;
+      const score = new Float32Array(maxLag + 2);
+      let top = 0;
+      for (let lag = minLag; lag <= maxLag; lag++) {
+        let s = 0;
+        let e1 = 0;
+        for (let k = 0; k < win; k += 2) {
+          s += x[c + k] * x[c + k + lag];
+          e1 += x[c + k + lag] ** 2;
+        }
+        score[lag] = s / Math.sqrt(e0 * e1 + 1e-12);
+        if (score[lag] > top) top = score[lag];
+      }
+      if (top < 0.6) continue;
+      for (let lag = minLag + 1; lag < maxLag; lag++) {
+        if (score[lag] > top * 0.9 && score[lag] >= score[lag - 1] && score[lag] >= score[lag + 1]) {
+          raw[i] = rate / lag;
+          break;
+        }
+      }
+    }
+    return raw.map((v, i) => {
+      if (!v) return 0;
+      const near = [];
+      for (let k = i - 2; k <= i + 2; k++) if (raw[k]) near.push(raw[k]);
+      return near.length < 3 ? 0 : quantile(near, 0.5);
+    });
+  }
+  function toSemitones(hz) {
+    const v = Array.from(hz).filter(Boolean);
+    if (v.length < 15) return null;
+    const mid = quantile(v, 0.5);
+    const st = Array.from(hz, (f) => f ? 12 * Math.log2(f / mid) : null);
+    const only = st.filter((s) => s !== null);
+    return { curve: st, range: quantile(only, 0.9) - quantile(only, 0.1), mid };
+  }
+  var s1 = (ms) => (Math.abs(ms) / 1e3).toFixed(1).replace(".", ",");
+  function analyzeTake({ mine, orig, rate, line, from, cleanOrig, peak }) {
+    const envM = envelope(mine, rate);
+    const envO = envelope(orig, rate);
+    const bm = speechBounds(envM);
+    const bo = cleanOrig ? speechBounds(envO) : null;
+    const near = (found, script) => Math.abs(found - script) <= 0.4 ? found : script;
+    const ref = bo ? { start: near(from + bo.start, line.start), end: near(from + bo.end, line.end) } : { start: line.start, end: line.end };
+    const notes = [];
+    if (!bm) return { envM, envO, from, ref, me: null, notes: [{ level: "bad", text: "Kay\u0131tta konu\u015Fma bulunamad\u0131." }], startMs: null };
+    const me = { start: from + bm.start, end: from + bm.end };
+    const startMs = Math.round((me.start - ref.start) * 1e3);
+    const endMs = Math.round((me.end - ref.end) * 1e3);
+    const add = (level, text) => notes.push({ level, text });
+    if (Math.abs(startMs) <= 150) add("ok", "Giri\u015Fin yerinde.");
+    else add(Math.abs(startMs) > 350 ? "bad" : "warn", `${s1(startMs)} sn ${startMs > 0 ? "ge\xE7 girdin" : "erken girdin"}.`);
+    if (Math.abs(endMs) <= 200) add("ok", "Biti\u015Fin yerinde.");
+    else add(Math.abs(endMs) > 500 ? "bad" : "warn", `${s1(endMs)} sn ${endMs > 0 ? "ge\xE7 bitirdin" : "erken bitirdin"}.`);
+    if (peak >= 0.985) add("bad", "Ses patlam\u0131\u015F. Mikrofondan biraz uzakla\u015F ya da giri\u015F seviyesini d\xFC\u015F\xFCr.");
+    else if (peak < 0.06) add("warn", "Kay\u0131t \xE7ok k\u0131s\u0131k. Mikrofona yakla\u015F.");
+    const inside = (hz, r) => hz.map((v, i) => from + i * HOP >= r.start && from + i * HOP <= r.end ? v : 0);
+    const pm = toSemitones(inside(pitchTrack(mine, rate, envM, bm.limit), me));
+    const po = cleanOrig && bo ? toSemitones(inside(pitchTrack(orig, rate, envO, bo.limit), ref)) : null;
+    if (pm && po) {
+      const d = pm.range - po.range;
+      if (d < -2 && pm.range < po.range * 0.65) add("warn", "Tonun orijinalden daha d\xFCz. Vurgulu yerlerde daha \xE7ok ini\u015F \xE7\u0131k\u0131\u015F dene.");
+      else if (d > 2.5 && pm.range > po.range * 1.6) add("warn", "Tonun orijinalden daha oynak.");
+      else add("ok", "Tondaki ini\u015F \xE7\u0131k\u0131\u015F miktar\u0131 orijinale yak\u0131n.");
+    }
+    const rateSyl = syllables(line.text) / Math.max(0.2, me.end - me.start);
+    return { envM, envO, from, ref, me, startMs, endMs, notes, pm, po, rateSyl };
+  }
+  var norm = (w) => w.toLocaleLowerCase("tr").replace(/[’'`]/g, "").replace(/[âàá]/g, "a").replace(/î/g, "i").replace(/û/g, "u").replace(/[^\p{L}\p{N}]/gu, "");
+  function similarity(a, b) {
+    const prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+    for (let i = 1; i <= a.length; i++) {
+      let diag = prev[0];
+      prev[0] = i;
+      for (let j = 1; j <= b.length; j++) {
+        const t = prev[j];
+        prev[j] = Math.min(prev[j] + 1, prev[j - 1] + 1, diag + (a[i - 1] === b[j - 1] ? 0 : 1));
+        diag = t;
+      }
+    }
+    return 1 - prev[b.length] / Math.max(1, a.length, b.length);
+  }
+  function compareWords(expected, heard) {
+    const split = (t) => String(t).split(/[\s\-–—]+/).filter((w) => norm(w));
+    const A = split(expected);
+    const B = split(heard);
+    const cost = (i2, j2) => 1.6 * (1 - similarity(norm(A[i2]), norm(B[j2])));
+    const D = Array.from({ length: A.length + 1 }, (_, i2) => Array.from({ length: B.length + 1 }, (_2, j2) => i2 ? j2 ? 0 : i2 : j2));
+    for (let i2 = 1; i2 <= A.length; i2++)
+      for (let j2 = 1; j2 <= B.length; j2++) D[i2][j2] = Math.min(D[i2 - 1][j2] + 1, D[i2][j2 - 1] + 1, D[i2 - 1][j2 - 1] + cost(i2 - 1, j2 - 1));
+    const out = [];
+    let i = A.length;
+    let j = B.length;
+    while (i || j) {
+      if (i && j && Math.abs(D[i][j] - (D[i - 1][j - 1] + cost(i - 1, j - 1))) < 1e-9) {
+        const sim = similarity(norm(A[i - 1]), norm(B[j - 1]));
+        out.push(sim === 1 ? { word: A[i - 1], state: "ok" } : { word: A[i - 1], state: "diff", heard: B[j - 1] });
+        i--;
+        j--;
+      } else if (i && Math.abs(D[i][j] - (D[i - 1][j] + 1)) < 1e-9) out.push({ word: A[--i], state: "missing" });
+      else out.push({ word: B[--j], state: "extra" });
+    }
+    return out.reverse();
+  }
 
   // src/core/separate.js
   var ORT = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/";
@@ -1562,90 +1828,6 @@ body.busy .serial .btn { opacity: .45; pointer-events: none; }
     }
   };
 
-  // src/core/adapt.js
-  var TR_VOWEL = /[aeıioöuüâîûAEIİOÖUÜÂÎÛ]/g;
-  var DIGIT = [2, 1, 2, 1, 1, 1, 2, 2, 2, 2];
-  var TENS = [0, 1, 2, 2, 1, 2, 2, 2, 2, 2];
-  function numberSyllables(n) {
-    if (n === 0) return DIGIT[0];
-    let s = 0;
-    if (n >= 1e6) {
-      s += numberSyllables(Math.floor(n / 1e6)) + 2;
-      n %= 1e6;
-    }
-    if (n >= 1e3) {
-      const k = Math.floor(n / 1e3);
-      s += (k > 1 ? numberSyllables(k) : 0) + 1;
-      n %= 1e3;
-    }
-    if (n >= 100) {
-      const y = Math.floor(n / 100);
-      s += (y > 1 ? DIGIT[y] : 0) + 1;
-      n %= 100;
-    }
-    return s + TENS[Math.floor(n / 10)] + (n % 10 ? DIGIT[n % 10] : 0);
-  }
-  function syllables(text) {
-    let s = 0;
-    const rest = String(text).replace(/\d+/g, (d) => {
-      s += d.length > 9 ? d.length * 2 : numberSyllables(Number(d));
-      return " ";
-    });
-    return s + (rest.match(TR_VOWEL) || []).length;
-  }
-  function budget(duration) {
-    return { target: Math.max(1, Math.round(duration * 5.8)), max: Math.max(2, Math.round((duration + 0.15) * 7.2)) };
-  }
-  function fit(text, duration) {
-    const count = syllables(text);
-    const { target, max } = budget(duration);
-    let level = "ok";
-    if (count > max) level = "long";
-    else if (count > target + Math.max(1, (max - target) * 0.6)) level = "tight";
-    else if (duration > 1.2 && count < target * 0.5) level = "short";
-    const label = { ok: "s\xFCreye uygun", tight: "biraz h\u0131zl\u0131", long: "\xE7ok uzun", short: "k\u0131sa kal\u0131r" }[level];
-    return { count, target, max, level, label };
-  }
-  function buildPrompt(items, { notes = "", retry = false } = {}) {
-    const rows = items.map(({ no, line }) => {
-      const d = line.end - line.start;
-      const b = budget(d);
-      let row = `${no} | ${d.toFixed(1)} sn | ${b.target} hece (en fazla ${b.max}) | ${line.original || line.text}`;
-      if (retry && line.original) row += ` | \u015Fu anki: ${line.text} (${syllables(line.text)} hece)`;
-      return row;
-    });
-    return `A\u015Fa\u011F\u0131daki film repliklerini T\xFCrk\xE7e dublaj i\xE7in uyarla.
-
-Kurallar:
-- Kelime kelime \xE7evirme; ayn\u0131 anlam\u0131 ve duyguyu T\xFCrk\xE7ede ger\xE7ekten s\xF6ylendi\u011Fi gibi ver.
-- Her replik verilen hece say\u0131s\u0131na yak\u0131n olsun, "en fazla" s\u0131n\u0131r\u0131n\u0131 ge\xE7mesin. T\xFCrk\xE7ede hece say\u0131s\u0131 = \xFCnl\xFC harf say\u0131s\u0131. Yazmadan \xF6nce say.
-- S\u0131\u011Fm\u0131yorsa anlam\u0131 koruyup k\u0131salt; s\xFCre uzunsa do\u011Fal kelimelerle doldur, uydurma bilgi ekleme.
-- M\xFCmk\xFCnse vurgulu kelime c\xFCmlede orijinaldekiyle ayn\u0131 yere gelsin; orijinal m, b, p ile bitiyorsa T\xFCrk\xE7esi de dudak kapatan bir sesle bitsin. Do\u011Fall\u0131k bundan \xF6nce gelir.
-- Sen/siz ve isimler sahne boyunca tutarl\u0131 olsun. Replikler birbirinin devam\u0131d\u0131r, ba\u011Flam\u0131 takip et.
-- Say\u0131lar\u0131 yaz\u0131yla yaz.
-- Metin otomatik konu\u015Fma tan\u0131madan geldi; bariz yanl\u0131\u015F duyulmu\u015F kelimeyi ba\u011Flamdan d\xFCzelt.
-${retry ? '- Bunlar daha \xF6nce uyarland\u0131 ama s\xFCreye oturmad\u0131. "\u015Fu anki" metni s\u0131n\u0131ra uyacak \u015Fekilde yeniden yaz.\n' : ""}${notes.trim() ? `
-Sahne hakk\u0131nda: ${notes.trim()}
-` : ""}
-Cevab\u0131 yaln\u0131zca \u015Fu bi\xE7imde ver, ba\u015Fka hi\xE7bir \u015Fey yazma:
-numara | T\xFCrk\xE7e replik
-
-Replikler (numara | s\xFCre | hedef hece | orijinal):
-${rows.join("\n")}`;
-  }
-  function parseReply(text) {
-    const out = /* @__PURE__ */ new Map();
-    for (const raw of String(text ?? "").split(/\r?\n/)) {
-      const m = raw.trim().match(/^[|*\s]*(\d{1,4})[*\s]*[|.):\-–]\s*(.+)$/);
-      if (!m) continue;
-      const cells = m[2].split("|").map((c) => c.trim()).filter(Boolean);
-      let body = cells.filter((c) => !/^[~≈]?\s*\d+([.,]\d+)?\s*(sn|saniye|hece)?(\s*\(.*\))?$/i.test(c)).at(0) || "";
-      body = body.replace(/\s*[(\[]\s*~?\d+\s*hece[^)\]]*[)\]]\s*$/i, "").replace(/^\*+|\*+$/g, "").replace(/^["“”«](.*)["“”»]$/, "$1").trim();
-      if (body) out.set(Number(m[1]), body);
-    }
-    return out;
-  }
-
   // src/platform/web.js
   async function getMicStream() {
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -1776,6 +1958,7 @@ ${rows.join("\n")}`;
     adaptStatus: $("adaptStatus"),
     btnAdaptCopy: $("btnAdaptCopy"),
     btnAdaptRetry: $("btnAdaptRetry"),
+    btnCheckAll: $("btnCheckAll"),
     serialBox: $("serialBox"),
     serialFrom: $("serialFrom"),
     btnSerialRec: $("btnSerialRec"),
@@ -1907,6 +2090,8 @@ ${rows.join("\n")}`;
     els.btnSep.textContent = SEP_LABEL;
     if (asrRunning) transcriber.cancel();
     editingKey = null;
+    analysisKey = null;
+    origAudio = null;
     state.takes.clear();
     exported = null;
     renderLines();
@@ -2297,6 +2482,8 @@ ${t} - `;
         h("span", "", `${(line.end - line.start).toFixed(1)} sn`)
       );
       if (isTurkish(line)) meta.append(fitBadge(line.text, line.end - line.start));
+      const timing = timingBadge(line);
+      if (timing) meta.append(timing);
       const takes = state.takes.list(line.key);
       if (takes.length) meta.append(h("span", "badge", `\u2713 ${takes.length} kay\u0131t`));
       const actions = h("div", "actions");
@@ -2315,6 +2502,10 @@ ${t} - `;
         mk("\u25CF Kay\u0131t", "rec", record),
         mk("\u{1F3A7} Dinle", "", listenTake, !takeOf(line)),
         mk("Orijinal", "", listenOriginal),
+        mk("\u{1F4CA} Analiz", "", () => {
+          analysisKey = analysisKey === line.key ? null : line.key;
+          renderLines();
+        }, !takeOf(line)),
         mk("\u270E D\xFCzelt", "", () => {
           editingKey = editingKey === line.key ? null : line.key;
           renderLines();
@@ -2325,10 +2516,12 @@ ${t} - `;
       if (takes.length) li.append(renderTakes(line, takes));
       li.append(actions);
       if (editingKey === line.key) li.append(renderEditor(line));
+      if (analysisKey === line.key && takeOf(line)) li.append(renderAnalysis(line));
       li.addEventListener("click", () => selectLine(line.key, true));
       els.lineList.append(li);
     });
     updateAdaptBox();
+    els.btnCheckAll.hidden = state.takes.size === 0;
     els.serialBox.hidden = state.lines.length < 2;
     const at = state.lines.findIndex((l) => l.key === state.selectedKey);
     els.serialFrom.textContent = at > 0 ? `${at + 1}. replikten ba\u015Flar.` : "Ba\u015Ftan ba\u015Flar.";
@@ -2695,6 +2888,224 @@ ${t} - `;
     setStatus("Kay\u0131t " + take.no + ' al\u0131nd\u0131 ve se\xE7ildi. "\u{1F3A7} Dinle" bu repli\u011Fi, "\u25B6 Oynat" videoyu b\xFCt\xFCn kay\u0131tlar\u0131nla \xE7alar.', "ok");
     renderLines();
   }
+  var ARATE = 16e3;
+  var analysisKey = null;
+  var origAudio = null;
+  async function resample(buffer, offset, dur, at = 0) {
+    const Ctx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    const ctx = new Ctx(1, Math.max(1, Math.round((at + dur) * ARATE)), ARATE);
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    src.connect(ctx.destination);
+    src.start(at, Math.max(0, offset), dur);
+    return (await ctx.startRendering()).getChannelData(0);
+  }
+  async function takeAudio(line, take, from, to) {
+    await decodeTake(take);
+    const lead = (take.lead || 0) + offsetSec();
+    const a = Math.max(from, take.from, take.cutFrom ?? from);
+    const b = Math.min(to, take.to);
+    const out = new Float32Array(Math.round((to - from) * ARATE));
+    if (b <= a) return out;
+    out.set((await resample(take.buffer, a - take.from + lead, b - a, a - from)).subarray(0, out.length));
+    return out;
+  }
+  async function origClip(from, to) {
+    const n = Math.round((to - from) * ARATE);
+    const out = new Float32Array(n);
+    if (bed) {
+      out.set((await resample(bed.stems.speech, from, to - from)).subarray(0, n));
+      return out;
+    }
+    if (origAudio?.file !== currentFile) {
+      const file = currentFile;
+      origAudio = { file, data: extractAudio(file).catch(() => new Float32Array(0)) };
+    }
+    const all = await origAudio.data;
+    out.set(all.subarray(Math.round(from * ARATE), Math.round(to * ARATE)).subarray(0, n));
+    return out;
+  }
+  async function analysisOf(line) {
+    const take = takeOf(line);
+    const stamp = [line.key, line.text, els.offset.value, !!bed].join("|");
+    if (take.analysis?.stamp === stamp) return take.analysis;
+    const i = state.lines.indexOf(line);
+    const prev = state.lines[i - 1];
+    const next = state.lines[i + 1];
+    const from = Math.max(0, line.start - 0.8, prev ? Math.min(line.start, (prev.end + line.start) / 2) : 0);
+    const to = Math.min(els.video.duration || Infinity, line.end + 1, next ? Math.max(line.end, (line.end + next.start) / 2) : Infinity);
+    const [mine, orig] = await Promise.all([takeAudio(line, take, from, Math.max(to, Math.min(take.to, line.end + 1))), origClip(from, to)]);
+    let peak = 0;
+    for (const v of mine) peak = Math.max(peak, Math.abs(v));
+    take.analysis = { stamp, ...analyzeTake({ mine, orig, rate: ARATE, line, from, cleanOrig: !!bed, peak }) };
+    return take.analysis;
+  }
+  function timingBadge(line) {
+    const a = takeOf(line)?.analysis;
+    if (!a || a.startMs === null) return null;
+    const n = a.notes[0];
+    const b = h("span", "fit " + (n.level === "bad" ? "long" : n.level === "warn" ? "tight" : "ok"), n.level === "ok" ? "giri\u015F yerinde" : n.text.replace(/\.$/, ""));
+    return b;
+  }
+  var C_ORIG = "#6ea0ff";
+  var C_ME = "#3ecf8e";
+  function setupCanvas(height) {
+    const c = h("canvas");
+    c.width = 900;
+    c.height = height * 2;
+    c.style.height = height + "px";
+    return [c, c.getContext("2d")];
+  }
+  function drawWaves(a) {
+    const [c, g] = setupCanvas(110);
+    const n = Math.max(a.envM.length, a.envO.length);
+    const X = (i) => i / n * c.width;
+    const half = c.height / 2;
+    const draw = (env, color, dir) => {
+      const max = Math.max(1e-3, ...env);
+      g.fillStyle = color;
+      for (let i = 0; i < env.length; i++) {
+        const v = env[i] / max * (half - 12);
+        g.fillRect(X(i), dir < 0 ? half - 2 - v : half + 2, Math.max(1.5, c.width / n - 0.5), v);
+      }
+    };
+    draw(a.envO, C_ORIG, -1);
+    draw(a.envM, C_ME, 1);
+    const mark = (t, color, y0, y1) => {
+      const x = X((t - a.from) / HOP);
+      g.strokeStyle = color;
+      g.lineWidth = 3;
+      g.beginPath();
+      g.moveTo(x, y0);
+      g.lineTo(x, y1);
+      g.stroke();
+    };
+    for (const t of [a.ref.start, a.ref.end]) mark(t, "#ffffff", 0, half);
+    if (a.me) for (const t of [a.me.start, a.me.end]) mark(t, "#ffffff", half, c.height);
+    c.setAttribute("role", "img");
+    c.setAttribute("aria-label", "\xDCstte orijinal, altta senin kayd\u0131n\u0131n ses dalgas\u0131; beyaz \xE7izgiler konu\u015Fman\u0131n ba\u015F\u0131 ve sonu");
+    return c;
+  }
+  function drawPitch(a) {
+    const [c, g] = setupCanvas(90);
+    const n = Math.max(a.pm.curve.length, a.po.curve.length);
+    const all = [...a.pm.curve, ...a.po.curve].filter((v) => v !== null);
+    const lim = Math.min(14, Math.max(5, ...all.map(Math.abs)));
+    const line = (curve, color) => {
+      g.strokeStyle = color;
+      g.lineWidth = 5;
+      g.lineCap = "round";
+      g.beginPath();
+      let pen = false;
+      curve.forEach((v, i) => {
+        if (v === null) return pen = false;
+        const x = i / n * c.width;
+        const y = c.height / 2 - Math.max(-lim, Math.min(lim, v)) / lim * (c.height / 2 - 10);
+        if (pen) g.lineTo(x, y);
+        else g.moveTo(x, y);
+        pen = true;
+      });
+      g.stroke();
+    };
+    line(a.po.curve, C_ORIG);
+    line(a.pm.curve, C_ME);
+    c.setAttribute("role", "img");
+    c.setAttribute("aria-label", "Ton e\u011Frisi: orijinal ve senin kayd\u0131n");
+    return c;
+  }
+  function caption(title) {
+    const cap = h("div", "cap");
+    const key = (color, text) => {
+      const s = h("span");
+      const i = h("i");
+      i.style.background = color;
+      s.append(i, text);
+      return s;
+    };
+    cap.append(h("b", "", title), key(C_ORIG, "orijinal"), key(C_ME, "sen"));
+    return cap;
+  }
+  function renderAnalysis(line) {
+    const box = h("div", "analysis");
+    box.addEventListener("click", (e) => e.stopPropagation());
+    box.append(h("p", "hint", "Hesaplan\u0131yor\u2026"));
+    const take = takeOf(line);
+    analysisOf(line).then((a) => {
+      box.replaceChildren(caption("Zamanlama"), drawWaves(a));
+      if (a.pm && a.po) box.append(caption("Ton"), drawPitch(a));
+      const ul = h("ul", "notes");
+      a.notes.forEach((n) => ul.append(h("li", n.level, n.text)));
+      box.append(ul);
+      if (!bed) box.append(h("p", "hint", 'Orijinalde m\xFCzik varken ton kar\u015F\u0131la\u015Ft\u0131r\u0131lamaz ve zamanlama senaryoya g\xF6re \xF6l\xE7\xFCl\xFCr. Daha do\u011Fru sonu\xE7 i\xE7in \xF6nce "\u{1F3BC} Arka plan\u0131 ay\u0131r".'));
+      if (a.me) box.append(renderWordCheck(line, take));
+    }).catch((err) => box.replaceChildren(h("p", "hint", "Analiz yap\u0131lamad\u0131: " + (err?.message || err))));
+    return box;
+  }
+  function renderWordCheck(line, take) {
+    const box = h("div");
+    const show = () => {
+      const words = compareWords(line.text, take.heard);
+      const row = h("div", "words");
+      for (const w of words) {
+        const s = h("span", w.state, w.word);
+        if (w.state === "diff") s.append(h("small", "", ` \u2192 ${w.heard}`));
+        s.title = { ok: "Net", diff: "Farkl\u0131 duyuldu", missing: "Duyulmad\u0131", extra: "Metinde yok" }[w.state];
+        row.append(s);
+      }
+      const bad = words.filter((w) => w.state !== "ok").length;
+      box.replaceChildren(
+        row,
+        h("p", "hint", bad ? "Sar\u0131: farkl\u0131 duyuldu. K\u0131rm\u0131z\u0131: duyulmad\u0131. Gri: metinde yok. Bilgisayar da yanl\u0131\u015F duyabilir, \xF6zellikle isimlerde; \xF6nce kendin dinle." : "B\xFCt\xFCn kelimeler net duyuldu.")
+      );
+    };
+    if (take.heard !== void 0) {
+      show();
+      return box;
+    }
+    const btn = h("button", "btn small", "\u{1F50D} Kelimeleri kontrol et");
+    const info = h("p", "hint", "");
+    btn.type = "button";
+    btn.addEventListener("click", async () => {
+      if (asrRunning || sepJob) return info.textContent = "\xD6nce s\xFCren i\u015Flem bitsin.";
+      if (state.mode !== "idle") return;
+      asrRunning = true;
+      btn.disabled = true;
+      try {
+        const audio = await takeAudio(line, take, Math.max(0, line.start - 0.8), line.end + 1.2);
+        take.heard = await transcriber.clip(audio, {
+          model: els.asrModel.value,
+          language: isTurkish(line) ? "tr" : els.asrLang.value,
+          onStatus: (s) => {
+            info.textContent = s.step === "download" ? `Model iniyor (bir kerelik): ${mb(s.loaded)} / ${mb(s.total)} MB` : s.step === "model" ? "Model a\xE7\u0131l\u0131yor\u2026" : "Dinleniyor\u2026";
+          }
+        });
+        show();
+      } catch (err) {
+        btn.disabled = false;
+        info.textContent = err.cancelled ? "Durduruldu." : "Kontrol edilemedi: " + (err?.message || err);
+      } finally {
+        asrRunning = false;
+      }
+    });
+    box.append(btn, info);
+    return box;
+  }
+  els.btnCheckAll.addEventListener("click", async () => {
+    if (state.mode !== "idle") return;
+    setStatus("Zamanlama kontrol ediliyor\u2026");
+    const done = state.lines.filter((l) => takeOf(l));
+    try {
+      for (const line of done) await analysisOf(line);
+    } catch (err) {
+      return setStatus("Kontrol edilemedi: " + (err?.message || err), "error");
+    }
+    const off = done.filter((l) => takeOf(l)?.analysis?.notes.some((n) => n.level === "bad"));
+    renderLines();
+    setStatus(
+      `${done.length} kay\u0131tl\u0131 replik kontrol edildi. ` + (off.length ? `Tekrar bakmaya de\u011Fer: ${off.map((l) => state.lines.indexOf(l) + 1).join(", ")}. replik.` : "Belirgin bir sorun yok."),
+      off.length ? "" : "ok"
+    );
+  });
   var exportJob = null;
   var exported = null;
   function stopAll() {
