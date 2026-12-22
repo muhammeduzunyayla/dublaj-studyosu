@@ -196,11 +196,23 @@ body.busy .serial .btn { opacity: .45; pointer-events: none; }
 #sepStatus.ok { color: var(--ok); }
 .duck { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); flex-wrap: wrap; }
 
+.wide { width: 100%; margin-top: 8px; background: var(--panel-2); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font: inherit; font-size: 14px; }
+#adaptBox a { color: var(--accent); }
+#adaptStatus.error { color: var(--warn); }
+#adaptStatus.ok { color: var(--ok); }
+#adaptBox[hidden], #btnAdaptRetry[hidden] { display: none; }
+.line .orig { margin: -4px 0 8px; font-size: 13px; color: var(--muted); }
+.fit { font-size: 12px; padding: 1px 7px; border-radius: 999px; border: 1px solid currentColor; white-space: nowrap; }
+.fit.ok { color: var(--ok); }
+.fit.tight, .fit.short { color: var(--warn); }
+.fit.long { color: #ff7d89; }
+.line .meta { flex-wrap: wrap; }
+
 </style>
 </head>
 <body>
   <header class="topbar">
-    <h1>Dublaj Stüdyosu <small>Aşama 3</small></h1>
+    <h1>Dublaj Stüdyosu <small>Aşama 4</small></h1>
     <div class="topbar-actions">
       <span id="videoName" class="muted"></span>
       <label class="btn primary" for="videoInput">Video seç</label>
@@ -321,6 +333,20 @@ body.busy .serial .btn { opacity: .45; pointer-events: none; }
         <ul id="scriptErrors" class="errors"></ul>
       </details>
 
+      <details class="script-box" id="adaptBox" hidden>
+        <summary>Türkçeye uyarla</summary>
+        <p class="hint"><b>1.</b> İstersen sahneyi anlat, sonra replikleri kopyala.</p>
+        <input id="adaptNotes" class="wide" placeholder="Örn: iki eski dost, samimi konuşuyorlar, sen dili" aria-label="Sahne hakkında">
+        <div class="export-row">
+          <button id="btnAdaptCopy" class="btn primary" type="button">📋 Replikleri kopyala</button>
+          <button id="btnAdaptRetry" class="btn" type="button" hidden></button>
+        </div>
+        <p class="hint"><b>2.</b> <a href="https://claude.ai/new" target="_blank" rel="noopener">Claude'da yeni sohbet aç</a>, yapıştır, gelen cevabı kopyala.</p>
+        <p class="hint"><b>3.</b> Cevabı buraya yapıştır, repliklere kendiliğinden yerleşir.</p>
+        <textarea id="adaptReply" rows="4" spellcheck="false" placeholder="1 | Türkçe replik&#10;2 | Türkçe replik"></textarea>
+        <p id="adaptStatus" class="hint" role="status"></p>
+      </details>
+
       <h2 class="list-title">Replikler <span id="lineCount" class="muted"></span></h2>
       <div class="serial" id="serialBox" hidden>
         <div class="export-row">
@@ -382,7 +408,7 @@ body.busy .serial .btn { opacity: .45; pointer-events: none; }
       }
       const start = parseTime(m[1]);
       const end = parseTime(m[2]);
-      const body = m[3].trim();
+      const [body, original = ""] = m[3].split("||").map((x) => x.trim());
       if (Number.isNaN(start) || Number.isNaN(end)) {
         errors.push({ lineNo, raw, message: "Zaman okunamad\u0131." });
         return;
@@ -402,6 +428,7 @@ body.busy .serial .btn { opacity: .45; pointer-events: none; }
         start,
         end,
         text: body,
+        original,
         words: body.split(/\s+/).filter(Boolean)
       });
     });
@@ -1127,11 +1154,11 @@ body.busy .serial .btn { opacity: .45; pointer-events: none; }
       return { ...l, start: Math.min(l.start, Math.max(floor, onset * WIN)) };
     });
   }
-  function lineToText({ start, end, text }) {
+  function lineToText({ start, end, text, original }) {
     let a = formatTime(start);
     let b = formatTime(end);
     if (a === b) b = formatTime(start + 0.1);
-    return `${a} - ${b} | ${text}`;
+    return `${a} - ${b} | ${text}` + (original ? ` || ${original}` : "");
   }
   function linesToScript(lines) {
     return lines.map(lineToText).join("\n") + (lines.length ? "\n" : "");
@@ -1535,6 +1562,90 @@ body.busy .serial .btn { opacity: .45; pointer-events: none; }
     }
   };
 
+  // src/core/adapt.js
+  var TR_VOWEL = /[aeıioöuüâîûAEIİOÖUÜÂÎÛ]/g;
+  var DIGIT = [2, 1, 2, 1, 1, 1, 2, 2, 2, 2];
+  var TENS = [0, 1, 2, 2, 1, 2, 2, 2, 2, 2];
+  function numberSyllables(n) {
+    if (n === 0) return DIGIT[0];
+    let s = 0;
+    if (n >= 1e6) {
+      s += numberSyllables(Math.floor(n / 1e6)) + 2;
+      n %= 1e6;
+    }
+    if (n >= 1e3) {
+      const k = Math.floor(n / 1e3);
+      s += (k > 1 ? numberSyllables(k) : 0) + 1;
+      n %= 1e3;
+    }
+    if (n >= 100) {
+      const y = Math.floor(n / 100);
+      s += (y > 1 ? DIGIT[y] : 0) + 1;
+      n %= 100;
+    }
+    return s + TENS[Math.floor(n / 10)] + (n % 10 ? DIGIT[n % 10] : 0);
+  }
+  function syllables(text) {
+    let s = 0;
+    const rest = String(text).replace(/\d+/g, (d) => {
+      s += d.length > 9 ? d.length * 2 : numberSyllables(Number(d));
+      return " ";
+    });
+    return s + (rest.match(TR_VOWEL) || []).length;
+  }
+  function budget(duration) {
+    return { target: Math.max(1, Math.round(duration * 5.8)), max: Math.max(2, Math.round((duration + 0.15) * 7.2)) };
+  }
+  function fit(text, duration) {
+    const count = syllables(text);
+    const { target, max } = budget(duration);
+    let level = "ok";
+    if (count > max) level = "long";
+    else if (count > target + Math.max(1, (max - target) * 0.6)) level = "tight";
+    else if (duration > 1.2 && count < target * 0.5) level = "short";
+    const label = { ok: "s\xFCreye uygun", tight: "biraz h\u0131zl\u0131", long: "\xE7ok uzun", short: "k\u0131sa kal\u0131r" }[level];
+    return { count, target, max, level, label };
+  }
+  function buildPrompt(items, { notes = "", retry = false } = {}) {
+    const rows = items.map(({ no, line }) => {
+      const d = line.end - line.start;
+      const b = budget(d);
+      let row = `${no} | ${d.toFixed(1)} sn | ${b.target} hece (en fazla ${b.max}) | ${line.original || line.text}`;
+      if (retry && line.original) row += ` | \u015Fu anki: ${line.text} (${syllables(line.text)} hece)`;
+      return row;
+    });
+    return `A\u015Fa\u011F\u0131daki film repliklerini T\xFCrk\xE7e dublaj i\xE7in uyarla.
+
+Kurallar:
+- Kelime kelime \xE7evirme; ayn\u0131 anlam\u0131 ve duyguyu T\xFCrk\xE7ede ger\xE7ekten s\xF6ylendi\u011Fi gibi ver.
+- Her replik verilen hece say\u0131s\u0131na yak\u0131n olsun, "en fazla" s\u0131n\u0131r\u0131n\u0131 ge\xE7mesin. T\xFCrk\xE7ede hece say\u0131s\u0131 = \xFCnl\xFC harf say\u0131s\u0131. Yazmadan \xF6nce say.
+- S\u0131\u011Fm\u0131yorsa anlam\u0131 koruyup k\u0131salt; s\xFCre uzunsa do\u011Fal kelimelerle doldur, uydurma bilgi ekleme.
+- M\xFCmk\xFCnse vurgulu kelime c\xFCmlede orijinaldekiyle ayn\u0131 yere gelsin; orijinal m, b, p ile bitiyorsa T\xFCrk\xE7esi de dudak kapatan bir sesle bitsin. Do\u011Fall\u0131k bundan \xF6nce gelir.
+- Sen/siz ve isimler sahne boyunca tutarl\u0131 olsun. Replikler birbirinin devam\u0131d\u0131r, ba\u011Flam\u0131 takip et.
+- Say\u0131lar\u0131 yaz\u0131yla yaz.
+- Metin otomatik konu\u015Fma tan\u0131madan geldi; bariz yanl\u0131\u015F duyulmu\u015F kelimeyi ba\u011Flamdan d\xFCzelt.
+${retry ? '- Bunlar daha \xF6nce uyarland\u0131 ama s\xFCreye oturmad\u0131. "\u015Fu anki" metni s\u0131n\u0131ra uyacak \u015Fekilde yeniden yaz.\n' : ""}${notes.trim() ? `
+Sahne hakk\u0131nda: ${notes.trim()}
+` : ""}
+Cevab\u0131 yaln\u0131zca \u015Fu bi\xE7imde ver, ba\u015Fka hi\xE7bir \u015Fey yazma:
+numara | T\xFCrk\xE7e replik
+
+Replikler (numara | s\xFCre | hedef hece | orijinal):
+${rows.join("\n")}`;
+  }
+  function parseReply(text) {
+    const out = /* @__PURE__ */ new Map();
+    for (const raw of String(text ?? "").split(/\r?\n/)) {
+      const m = raw.trim().match(/^[|*\s]*(\d{1,4})[*\s]*[|.):\-–]\s*(.+)$/);
+      if (!m) continue;
+      const cells = m[2].split("|").map((c) => c.trim()).filter(Boolean);
+      let body = cells.filter((c) => !/^[~≈]?\s*\d+([.,]\d+)?\s*(sn|saniye|hece)?(\s*\(.*\))?$/i.test(c)).at(0) || "";
+      body = body.replace(/\s*[(\[]\s*~?\d+\s*hece[^)\]]*[)\]]\s*$/i, "").replace(/^\*+|\*+$/g, "").replace(/^["“”«](.*)["“”»]$/, "$1").trim();
+      if (body) out.set(Number(m[1]), body);
+    }
+    return out;
+  }
+
   // src/platform/web.js
   async function getMicStream() {
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -1659,6 +1770,12 @@ body.busy .serial .btn { opacity: .45; pointer-events: none; }
     sepStatus: $("sepStatus"),
     duck: $("duck"),
     duckLabel: $("duckLabel"),
+    adaptBox: $("adaptBox"),
+    adaptNotes: $("adaptNotes"),
+    adaptReply: $("adaptReply"),
+    adaptStatus: $("adaptStatus"),
+    btnAdaptCopy: $("btnAdaptCopy"),
+    btnAdaptRetry: $("btnAdaptRetry"),
     serialBox: $("serialBox"),
     serialFrom: $("serialFrom"),
     btnSerialRec: $("btnSerialRec"),
@@ -2084,7 +2201,8 @@ ${t} - `;
       });
       const sec = Math.round((performance.now() - t0) / 1e3);
       if (lines.length) {
-        asrStatus(`${lines.length} replik bulundu (${sec} sn${transcriber.device === "wasm" ? ", ekran kart\u0131 kullan\u0131lamad\u0131" : ""}). Hatal\u0131 olanlar\u0131 "\u270E D\xFCzelt" ile d\xFCzelt.`, "ok");
+        asrStatus(`${lines.length} replik bulundu (${sec} sn${transcriber.device === "wasm" ? ", ekran kart\u0131 kullan\u0131lamad\u0131" : ""}). Hatal\u0131 olanlar\u0131 "\u270E D\xFCzelt" ile d\xFCzelt.` + (els.asrLang.value === "tr" ? "" : " Sonra a\u015Fa\u011F\u0131dan T\xFCrk\xE7eye uyarla."), "ok");
+        if (els.asrLang.value !== "tr") els.adaptBox.open = true;
       } else asrStatus("Videoda konu\u015Fma bulunamad\u0131. Dil se\xE7imini kontrol et.", "error");
     } catch (err) {
       if (err.cancelled) asrStatus("Durduruldu.");
@@ -2096,6 +2214,75 @@ ${t} - `;
       els.asrLang.disabled = els.asrModel.disabled = false;
       els.scriptText.readOnly = false;
     }
+  });
+  var isTurkish = (line) => !!line.original || els.asrLang.value === "tr";
+  function fitBadge(text, duration, detail = false) {
+    const f = fit(text, duration);
+    const b = h("span", "fit " + f.level, `${f.count} hece \xB7 ${f.label}` + (detail ? ` (hedef ${f.target}, en fazla ${f.max})` : ""));
+    b.title = `Bu s\xFCreye rahat s\u0131\u011Fan: ${f.target} hece, en fazla ${f.max}`;
+    return b;
+  }
+  var numbered = () => state.lines.map((line, i) => ({ no: i + 1, line }));
+  var misfits = () => numbered().filter(({ line }) => line.original && ["long", "short"].includes(fit(line.text, line.end - line.start).level));
+  function adaptStatus(msg, kind = "") {
+    els.adaptStatus.textContent = msg;
+    els.adaptStatus.className = "hint " + kind;
+  }
+  function updateAdaptBox() {
+    els.adaptBox.hidden = !state.lines.length || els.asrLang.value === "tr" && !state.lines.some((l) => l.original);
+    const n = misfits().length;
+    els.btnAdaptRetry.hidden = !n;
+    els.btnAdaptRetry.textContent = `\u{1F4CB} S\u0131\u011Fmayan ${n} repli\u011Fi kopyala`;
+  }
+  async function copyPrompt(items, retry) {
+    const text = buildPrompt(items, { notes: els.adaptNotes.value, retry });
+    try {
+      await navigator.clipboard.writeText(text);
+      adaptStatus(`${items.length} replik kopyaland\u0131. Claude'a yap\u0131\u015Ft\u0131r, cevab\u0131 a\u015Fa\u011F\u0131daki kutuya getir.`, "ok");
+    } catch {
+      els.adaptReply.value = text;
+      els.adaptReply.focus();
+      els.adaptReply.select();
+      adaptStatus("Otomatik kopyalanamad\u0131. Metin a\u015Fa\u011F\u0131daki kutuda se\xE7ili, elle kopyala.", "error");
+    }
+  }
+  els.btnAdaptCopy.addEventListener("click", () => copyPrompt(numbered(), false));
+  els.btnAdaptRetry.addEventListener("click", () => copyPrompt(misfits(), true));
+  var replyTimer = 0;
+  els.adaptReply.addEventListener("input", () => {
+    clearTimeout(replyTimer);
+    replyTimer = setTimeout(applyReply, 300);
+  });
+  function applyReply() {
+    const raw = els.adaptReply.value;
+    if (!raw.trim()) return;
+    if (raw.includes("Replikler (numara | s\xFCre")) return adaptStatus("Bu kopyalad\u0131\u011F\u0131n soru metni. Claude'un cevab\u0131n\u0131 yap\u0131\u015Ft\u0131r.", "error");
+    if (state.mode !== "idle" || asrRunning) return adaptStatus("\xD6nce \xE7alan ya da s\xFCren i\u015Flemi durdur, sonra tekrar yap\u0131\u015Ft\u0131r.", "error");
+    const reply = parseReply(raw);
+    const rows = els.scriptText.value.split(/\r?\n/);
+    let done = 0;
+    state.lines.forEach((line, i) => {
+      const text = reply.get(i + 1);
+      if (!text) return;
+      rows[line.row] = lineToText({ ...line, text, original: line.original || line.text });
+      done++;
+    });
+    if (!done) return adaptStatus('Yap\u0131\u015Ft\u0131r\u0131lan metinde "numara | replik" sat\u0131r\u0131 bulunamad\u0131.', "error");
+    editingKey = null;
+    exported = null;
+    els.scriptText.value = rows.join("\n");
+    els.adaptReply.value = "";
+    applyScript();
+    const missing = state.lines.filter((l) => !l.original).length;
+    const bad = misfits().length;
+    adaptStatus(
+      `${done} replik T\xFCrk\xE7eye \xE7evrildi.` + (missing ? ` ${missing} replik h\xE2l\xE2 orijinal dilde.` : "") + (bad ? ` ${bad} tanesi s\xFCreye oturmuyor: "\u270E D\xFCzelt" ile k\u0131salt ya da yeniden kopyalay\u0131p d\xFCzelttir.` : " Hepsi s\xFCreye s\u0131\u011F\u0131yor."),
+      missing || bad ? "error" : "ok"
+    );
+  }
+  els.asrLang.addEventListener("change", () => {
+    saveSettings();
+    renderLines();
   });
   function renderLines() {
     els.lineList.replaceChildren();
@@ -2109,6 +2296,7 @@ ${t} - `;
         h("span", "mono", `#${i + 1}  ${formatTime(line.start)} \u2192 ${formatTime(line.end)}`),
         h("span", "", `${(line.end - line.start).toFixed(1)} sn`)
       );
+      if (isTurkish(line)) meta.append(fitBadge(line.text, line.end - line.start));
       const takes = state.takes.list(line.key);
       if (takes.length) meta.append(h("span", "badge", `\u2713 ${takes.length} kay\u0131t`));
       const actions = h("div", "actions");
@@ -2133,12 +2321,14 @@ ${t} - `;
         })
       );
       li.append(meta, h("div", "text", line.text));
+      if (line.original) li.append(h("div", "orig", line.original));
       if (takes.length) li.append(renderTakes(line, takes));
       li.append(actions);
       if (editingKey === line.key) li.append(renderEditor(line));
       li.addEventListener("click", () => selectLine(line.key, true));
       els.lineList.append(li);
     });
+    updateAdaptBox();
     els.serialBox.hidden = state.lines.length < 2;
     const at = state.lines.findIndex((l) => l.key === state.selectedKey);
     els.serialFrom.textContent = at > 0 ? `${at + 1}. replikten ba\u015Flar.` : "Ba\u015Ftan ba\u015Flar.";
@@ -2185,6 +2375,13 @@ ${t} - `;
       );
       return { row, input };
     };
+    const live = h("div", "time");
+    const refresh = () => {
+      const d = parseTime(b.input.value) - parseTime(a.input.value);
+      live.replaceChildren(...isTurkish(line) && d > 0 ? [fitBadge(text.value, d, true)] : []);
+    };
+    box.addEventListener("input", refresh);
+    box.addEventListener("click", refresh);
     const a = timeRow("Ba\u015Flang\u0131\xE7", line.start);
     const b = timeRow("Biti\u015F", line.end);
     const save = () => {
@@ -2204,7 +2401,7 @@ ${t} - `;
       state.selectedKey = key;
       editingKey = null;
       exported = null;
-      replaceRow(line, lineToText({ start, end, text: body }));
+      replaceRow(line, lineToText({ start, end, text: body, original: line.original }));
       setStatus("Replik d\xFCzeltildi.", "ok");
     };
     const foot = h("div", "foot");
@@ -2233,7 +2430,8 @@ ${t} - `;
     box.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && e.target.tagName === "INPUT") save();
     });
-    box.append(text, a.row, b.row, foot);
+    box.append(text, live, a.row, b.row, foot);
+    refresh();
     return box;
   }
   function renderTakes(line, takes) {
