@@ -283,8 +283,9 @@ textarea[readonly] { opacity: .7; }
               <option value="ko">Korece konuşuluyor</option>
             </select>
             <select id="asrModel" aria-label="Doğruluk">
-              <option value="small">Daha doğru</option>
-              <option value="base">Daha hızlı</option>
+              <option value="turbo">En doğru (760 MB, bilgisayar)</option>
+              <option value="small">Dengeli (560 MB)</option>
+              <option value="base">Hızlı (200 MB)</option>
             </select>
             <button id="btnAsr" class="btn primary" type="button">✨ Replikleri çıkar</button>
           </div>
@@ -1019,7 +1020,8 @@ textarea[readonly] { opacity: .7; }
   var RATE = 16e3;
   var MODELS = {
     base: "onnx-community/whisper-base_timestamped",
-    small: "onnx-community/whisper-small_timestamped"
+    small: "onnx-community/whisper-small_timestamped",
+    turbo: "onnx-community/whisper-large-v3-turbo_timestamped"
   };
   function workerMain() {
     let asr = null;
@@ -1030,7 +1032,7 @@ textarea[readonly] { opacity: .7; }
           const files = {};
           const options = (device2) => ({
             device: device2,
-            dtype: device2 === "webgpu" ? { encoder_model: "fp32", decoder_model_merged: "q4" } : "q8",
+            dtype: device2 === "webgpu" ? { encoder_model: data.model.includes("turbo") ? "q4" : "fp32", decoder_model_merged: "q4" } : "q8",
             progress_callback: (p) => {
               if (p.status !== "progress" || !p.total) return;
               files[p.file] = [p.loaded, p.total];
@@ -1104,7 +1106,7 @@ textarea[readonly] { opacity: .7; }
       });
     }
     /**
-     * @param {{ file: Blob, model: 'base'|'small', language: string,
+     * @param {{ file: Blob, model: 'base'|'small'|'turbo', language: string,
      *   onStatus: (s: {step: string, loaded?: number, total?: number, done?: number, of?: number}) => void,
      *   onLines: (lines: any[]) => void }} o
      */
