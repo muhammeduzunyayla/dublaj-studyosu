@@ -1,7 +1,7 @@
-# Dublaj Stüdyosu
+# Fezalaj
 
-Dublaj çalışmak için küçük bir web uygulaması: videoyu izle, orijinal ses kısılır, replik zamanında geri sayım ve metin çıkar, mikrofonla söyle, kaydını videoyla birlikte dinle.
+Dublaj çalışma stüdyosu: sahneni seç, repliğini oku, dublajlı videonu al.
 
 Uygulamanın tamamı `index.html` dosyasındadır. Videolar ve kayıtlar cihazdan dışarı çıkmaz.
 
-Kaynak kod ve geliştirme notları ayrı bir projede tutulur.
+by Muhammed UZUNYAYLA
