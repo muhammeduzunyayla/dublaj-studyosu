@@ -672,70 +672,104 @@ body.busy .takes, body.busy .export .btn { opacity: .45; pointer-events: none; }
     "video/webm",
     "video/mp4"
   ];
+  var badTypes = /* @__PURE__ */ new Set();
   function pickVideoType() {
     if (typeof MediaRecorder === "undefined" || !HTMLCanvasElement.prototype.captureStream) return "";
-    return VIDEO_TYPES.find((m) => MediaRecorder.isTypeSupported(m)) || "";
+    return VIDEO_TYPES.find((m) => !badTypes.has(m) && MediaRecorder.isTypeSupported(m)) || "";
   }
-  var once = (el, ok) => new Promise((resolve, reject) => {
-    el.addEventListener(ok, resolve, { once: true });
-    el.addEventListener("error", () => reject(new Error("Video okunamad\u0131")), { once: true });
-  });
-  function exportVideo({ url, ctx, canvas, host, items, from, to, guide, offsetSec: offsetSec2 = 0, onProgress = () => {
+  function until(el, events, ready) {
+    return new Promise((resolve, reject) => {
+      const timer = setInterval(() => check(), 100);
+      const finish = (fn, arg) => {
+        clearInterval(timer);
+        events.forEach((e) => el.removeEventListener(e, check));
+        el.removeEventListener("error", fail);
+        fn(arg);
+      };
+      function check() {
+        if (ready()) finish(resolve);
+      }
+      function fail() {
+        finish(reject, new Error("video okunamad\u0131"));
+      }
+      events.forEach((e) => el.addEventListener(e, check));
+      el.addEventListener("error", fail);
+      check();
+    });
+  }
+  function exportVideo({ url, ctx, canvas, host, plan, guide, onProgress = () => {
+  }, onStep = () => {
   } }) {
-    let cancelled = false;
-    let wake = () => {
+    const CANCEL = Symbol("cancel");
+    let abort;
+    const aborted = new Promise((_, reject) => abort = reject);
+    aborted.catch(() => {
+    });
+    const step = (name, promise, ms = 15e3) => {
+      onStep(name);
+      let timer;
+      const late = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`"${name}" ad\u0131m\u0131nda tak\u0131ld\u0131`)), ms);
+      });
+      return Promise.race([promise, late, aborted]).finally(() => clearTimeout(timer));
     };
-    const cancel = () => {
-      cancelled = true;
-      wake();
-    };
+    const v = document.createElement("video");
+    v.playsInline = true;
+    v.preload = "auto";
+    v.className = "export-source";
+    v.src = url;
+    host.append(v);
+    const out = ctx.createMediaStreamDestination();
+    const mix = ctx.createGain();
+    const orig = ctx.createGain();
+    orig.gain.value = 0;
+    const el = ctx.createMediaElementSource(v);
+    el.connect(orig).connect(mix);
+    mix.connect(out);
+    mix.connect(ctx.destination);
+    const resumed = ctx.resume();
+    const unlocked = v.play();
+    resumed.catch(() => {
+    });
+    unlocked.catch(() => {
+    });
     const run = async () => {
-      const mimeType = pickVideoType();
-      if (!mimeType) throw new Error("Bu taray\u0131c\u0131 video d\u0131\u015Fa aktarmay\u0131 desteklemiyor");
-      const v = document.createElement("video");
-      v.playsInline = true;
-      v.className = "export-source";
-      v.src = url;
-      host.append(v);
       const sources = [];
-      const nodes = [];
       let rec = null;
       let raf = 0;
       let stream = null;
+      const mimeType = pickVideoType();
       try {
-        if (v.readyState < 1) await once(v, "loadedmetadata");
+        if (!mimeType) throw new Error("bu taray\u0131c\u0131 video d\u0131\u015Fa aktarmay\u0131 desteklemiyor");
+        const { items, from, to, offsetSec: offsetSec2 } = await step("kay\u0131tlar\u0131 okuma", plan, 6e4);
+        await step("sesi a\xE7ma", resumed);
+        await step("videoyu a\xE7ma", unlocked);
+        v.pause();
+        v.currentTime = from;
+        await step("ba\u015Fa sarma", until(v, ["seeked", "canplay"], () => !v.seeking && v.readyState >= 2 && Math.abs(v.currentTime - from) < 0.5));
         const scale = Math.min(1, 1280 / Math.max(v.videoWidth, v.videoHeight));
         canvas.width = Math.max(2, Math.round(v.videoWidth * scale / 2) * 2);
         canvas.height = Math.max(2, Math.round(v.videoHeight * scale / 2) * 2);
         const g2d = canvas.getContext("2d");
-        if (Math.abs(v.currentTime - from) > 0.01) {
-          const seeked = once(v, "seeked");
-          v.currentTime = from;
-          await seeked;
-        }
-        if (v.readyState < 2) await once(v, "loadeddata");
-        if (cancelled) return null;
         g2d.drawImage(v, 0, 0, canvas.width, canvas.height);
-        const out = ctx.createMediaStreamDestination();
-        const mix = ctx.createGain();
-        mix.connect(out);
-        mix.connect(ctx.destination);
-        const orig = ctx.createGain();
-        orig.gain.value = guide;
-        const el = ctx.createMediaElementSource(v);
-        el.connect(orig).connect(mix);
-        nodes.push(mix, orig, el);
         stream = canvas.captureStream(30);
         out.stream.getAudioTracks().forEach((t) => stream.addTrack(t));
         rec = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 5e6, audioBitsPerSecond: 16e4 });
         const chunks = [];
         rec.ondataavailable = (e) => e.data.size && chunks.push(e.data);
-        await ctx.resume();
-        await v.play();
-        if (cancelled) return null;
+        const recFailed = new Promise((_, reject) => {
+          rec.onerror = () => {
+            badTypes.add(mimeType);
+            reject(new Error("kaydedici bu bi\xE7imde \xE7al\u0131\u015Fmad\u0131, tekrar basarsan ba\u015Fka bi\xE7im denenecek"));
+          };
+        });
+        recFailed.catch(() => {
+        });
+        await step("oynatma", v.play());
         rec.start(1e3);
         const t0 = ctx.currentTime - v.currentTime;
         const now = ctx.currentTime;
+        orig.gain.setValueAtTime(guide, now);
         for (const { line, take } of items) {
           const s = takeSegment(line, take, offsetSec2);
           if (!s || s.at < from - 0.01 || s.at >= to) continue;
@@ -743,21 +777,39 @@ body.busy .takes, body.busy .export .btn { opacity: .45; pointer-events: none; }
           orig.gain.setValueAtTime(0, Math.max(now, t0 + line.start));
           orig.gain.setValueAtTime(guide, Math.max(now, t0 + line.end));
         }
-        await new Promise((resolve) => {
-          wake = resolve;
-          const step = () => {
-            if (cancelled) return;
+        onStep("");
+        const played = new Promise((resolve, reject) => {
+          let last = -1;
+          let moved = performance.now();
+          const draw = () => {
             g2d.drawImage(v, 0, 0, canvas.width, canvas.height);
-            onProgress(Math.min(1, Math.max(0, (v.currentTime - from) / (to - from))));
-            if (v.currentTime >= to || v.ended) return resolve();
-            raf = requestAnimationFrame(step);
+            const t = v.currentTime;
+            if (t !== last) {
+              last = t;
+              moved = performance.now();
+            } else if (performance.now() - moved > 8e3) {
+              return reject(new Error(`video ${t.toFixed(1)}. saniyede ilerlemeyi b\u0131rakt\u0131`));
+            }
+            onProgress(Math.min(1, Math.max(0, (t - from) / (to - from))));
+            if (t >= to || v.ended) return resolve();
+            raf = requestAnimationFrame(draw);
           };
-          step();
+          draw();
         });
+        await Promise.race([played, recFailed, aborted]);
         const stopped = new Promise((r) => rec.onstop = r);
         rec.stop();
-        await stopped;
-        return cancelled ? null : new Blob(chunks, { type: mimeType.split(";")[0] });
+        await step("dosyay\u0131 kapatma", stopped);
+        const blob = new Blob(chunks, { type: mimeType.split(";")[0] });
+        if (!blob.size) {
+          badTypes.add(mimeType);
+          throw new Error("dosya bo\u015F \xE7\u0131kt\u0131, tekrar basarsan ba\u015Fka bi\xE7im denenecek");
+        }
+        return blob;
+      } catch (err) {
+        if (err === CANCEL) return null;
+        err.message += ` [${mimeType || "bi\xE7im yok"}, haz\u0131r: ${v.readyState}, ses: ${ctx.state}]`;
+        throw err;
       } finally {
         cancelAnimationFrame(raf);
         if (rec && rec.state !== "inactive") rec.stop();
@@ -767,7 +819,7 @@ body.busy .takes, body.busy .export .btn { opacity: .45; pointer-events: none; }
           } catch {
           }
         });
-        nodes.forEach((n) => n.disconnect());
+        [mix, orig, el].forEach((n) => n.disconnect());
         stream?.getTracks().forEach((t) => t.stop());
         v.pause();
         v.removeAttribute("src");
@@ -775,7 +827,7 @@ body.busy .takes, body.busy .export .btn { opacity: .45; pointer-events: none; }
         v.remove();
       }
     };
-    return { done: run(), cancel };
+    return { done: run(), cancel: () => abort(CANCEL) };
   }
 
   // src/platform/web.js
@@ -1455,21 +1507,22 @@ ${t} - `;
     if (state.mode !== "idle" || !requireVideo()) return;
     els.video.pause();
     setAudioMode("playback");
-    getPlayCtx().resume();
     setMode("export");
     exported = null;
     els.exportReady.hidden = true;
-    const release = await keepAwake();
+    els.exportCanvas.hidden = false;
+    let release = () => {
+    };
+    keepAwake().then((r) => release = r);
     try {
-      const plan = await exportPlan();
-      els.exportCanvas.hidden = false;
       exportJob = exportVideo({
-        ...plan,
+        plan: exportPlan(),
         url: state.source.url,
-        ctx: playCtx,
+        ctx: getPlayCtx(),
         canvas: els.exportCanvas,
         host: els.wrap,
         guide: guideLevel(),
+        onStep: (name) => name && setStatus(`Haz\u0131rlan\u0131yor: ${name}\u2026`),
         onProgress: (p) => setStatus(`Video haz\u0131rlan\u0131yor\u2026 %${Math.round(p * 100)} (Durdur: iptal)`)
       });
       const blob = await exportJob.done;
