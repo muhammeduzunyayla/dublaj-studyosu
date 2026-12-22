@@ -153,11 +153,30 @@ textarea {
 .line .actions { display: flex; gap: 6px; flex-wrap: wrap; }
 body.busy .line .actions .btn:not(.stop) { opacity: .45; pointer-events: none; }
 
+.takes { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.take { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--panel-2); }
+.take.selected { border-color: var(--ok); }
+.take button { background: none; border: 0; color: var(--muted); font: inherit; font-size: 13px; padding: 7px 10px; cursor: pointer; }
+.take button + button { border-left: 1px solid var(--line); }
+.take.selected .pick { color: var(--ok); font-weight: 600; }
+.take button:hover { color: var(--text); }
+body.busy .takes, body.busy .export .btn { opacity: .45; pointer-events: none; }
+.export { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 0 14px 12px; margin-top: 10px; }
+.export[hidden], .export-row[hidden], .export-canvas[hidden] { display: none; }
+.export-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 8px; }
+.export select { background: var(--panel-2); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 7px 8px; font: inherit; }
+.export-canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; }
+.export-source { position: absolute; width: 2px; height: 2px; opacity: .01; pointer-events: none; }
+@media (max-width: 600px) {
+  .topbar h1 small, #videoName { display: none; }
+  .topbar .btn { white-space: nowrap; }
+}
+
 </style>
 </head>
 <body>
   <header class="topbar">
-    <h1>Dublaj Stüdyosu <small>Aşama 1</small></h1>
+    <h1>Dublaj Stüdyosu <small>Aşama 2</small></h1>
     <div class="topbar-actions">
       <span id="videoName" class="muted"></span>
       <label class="btn primary" for="videoInput">Video seç</label>
@@ -171,6 +190,7 @@ body.busy .line .actions .btn:not(.stop) { opacity: .45; pointer-events: none; }
         <video id="video" playsinline preload="auto"></video>
         <div class="overlay countdown" id="countdown"></div>
         <div class="overlay caption" id="caption"></div>
+        <canvas id="exportCanvas" class="export-canvas" hidden></canvas>
         <div class="rec-dot">● KAYIT</div>
         <div class="empty" id="emptyState">Başlamak için bir video seç<br><small>ya da dosyayı buraya sürükle</small></div>
       </div>
@@ -190,6 +210,23 @@ body.busy .line .actions .btn:not(.stop) { opacity: .45; pointer-events: none; }
 
       <div id="status" class="status" role="status"></div>
       <pre id="diag" class="diag" hidden></pre>
+
+      <section class="export" id="exportBox" hidden>
+        <h2 class="list-title">Dışa aktar</h2>
+        <div class="export-row">
+          <select id="exportRange" aria-label="Hangi bölüm">
+            <option value="scene">Sadece kayıtlı bölüm</option>
+            <option value="all">Videonun tamamı</option>
+          </select>
+          <button id="btnExportVideo" class="btn primary" type="button">🎬 Dublajlı video hazırla</button>
+          <button id="btnExportAudio" class="btn" type="button">🎵 Sadece sesim (WAV)</button>
+        </div>
+        <div id="exportReady" class="export-row" hidden>
+          <span id="exportInfo"></span>
+          <button id="btnSaveVideo" class="btn primary" type="button">⬇ Videoyu kaydet</button>
+        </div>
+        <p class="hint">Video, süresi kadar bekletir (1 dakikalık sahne 1 dakika). Bu sırada sayfayı açık ve önde tut. Orijinal sesin seviyesi Ayarlar'dakiyle aynı olur.</p>
+      </section>
 
       <details class="settings" open>
         <summary>Ayarlar</summary>
@@ -512,6 +549,235 @@ body.busy .line .actions .btn:not(.stop) { opacity: .45; pointer-events: none; }
     }
   };
 
+  // src/core/takes.js
+  var DUB_LEAD = 0.3;
+  var TakeStore = class {
+    constructor() {
+      this._map = /* @__PURE__ */ new Map();
+      this._id = 0;
+    }
+    /** Kaydi olan replik sayisi. */
+    get size() {
+      return this._map.size;
+    }
+    list(key) {
+      return this._map.get(key)?.takes ?? [];
+    }
+    selected(key) {
+      const g = this._map.get(key);
+      return g ? g.takes.find((t) => t.id === g.selectedId) ?? null : null;
+    }
+    /** Yeni kayit eklenir ve secili olur. */
+    add(line, data) {
+      let g = this._map.get(line.key);
+      if (!g) this._map.set(line.key, g = { text: line.text, takes: [], selectedId: 0, nextNo: 1 });
+      const take = { ...data, id: ++this._id, no: g.nextNo++ };
+      g.text = line.text;
+      g.takes.push(take);
+      g.selectedId = take.id;
+      return take;
+    }
+    select(key, id) {
+      const g = this._map.get(key);
+      if (g?.takes.some((t) => t.id === id)) g.selectedId = id;
+    }
+    /** Secili kayit silinirse kalanlarin en yenisi secilir. */
+    remove(key, id) {
+      const g = this._map.get(key);
+      if (!g) return;
+      g.takes = g.takes.filter((t) => t.id !== id);
+      if (!g.takes.length) this._map.delete(key);
+      else if (g.selectedId === id) g.selectedId = g.takes[g.takes.length - 1].id;
+    }
+    /** Repligin zamani degistiyse kayitlari ayni metinli yeni satira tasir. */
+    relink(lines) {
+      const keys = new Set(lines.map((l) => l.key));
+      for (const [key, g] of [...this._map]) {
+        if (keys.has(key)) continue;
+        const target = lines.find((l) => l.text === g.text && !this._map.has(l.key));
+        if (target) {
+          this._map.delete(key);
+          this._map.set(target.key, g);
+        }
+      }
+    }
+    clear() {
+      this._map.clear();
+    }
+  };
+  function takeSegment(line, take, offsetSec2 = 0) {
+    let at = Math.max(take.from, line.start - DUB_LEAD);
+    let offset = at - take.from + offsetSec2;
+    if (offset < 0) {
+      at -= offset;
+      offset = 0;
+    }
+    const duration = Math.min(take.to - at, take.buffer.duration - offset);
+    return duration > 0 ? { at, offset, duration } : null;
+  }
+
+  // src/core/wav.js
+  function encodeWav(samples, sampleRate) {
+    const buf = new ArrayBuffer(44 + samples.length * 2);
+    const v = new DataView(buf);
+    const str = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+    str(0, "RIFF");
+    v.setUint32(4, 36 + samples.length * 2, true);
+    str(8, "WAVEfmt ");
+    v.setUint32(16, 16, true);
+    v.setUint16(20, 1, true);
+    v.setUint16(22, 1, true);
+    v.setUint32(24, sampleRate, true);
+    v.setUint32(28, sampleRate * 2, true);
+    v.setUint16(32, 2, true);
+    v.setUint16(34, 16, true);
+    str(36, "data");
+    v.setUint32(40, samples.length * 2, true);
+    for (let i = 0; i < samples.length; i++) {
+      const s = Math.max(-1, Math.min(1, samples[i]));
+      v.setInt16(44 + i * 2, Math.round(s * 32767), true);
+    }
+    return buf;
+  }
+
+  // src/core/exporter.js
+  var FADE = 0.01;
+  function schedule(ctx, dest, buffer, when, offset, duration) {
+    const src = ctx.createBufferSource();
+    const g = ctx.createGain();
+    src.buffer = buffer;
+    g.gain.setValueAtTime(0, when);
+    g.gain.linearRampToValueAtTime(1, when + FADE);
+    g.gain.setValueAtTime(1, Math.max(when + FADE, when + duration - FADE));
+    g.gain.linearRampToValueAtTime(0, when + duration);
+    src.connect(g).connect(dest);
+    src.start(when, offset, duration);
+    return src;
+  }
+  async function renderWav(items, { from, to, offsetSec: offsetSec2 = 0, sampleRate = 48e3 }) {
+    const Ctx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    const ctx = new Ctx(1, Math.ceil((to - from) * sampleRate), sampleRate);
+    for (const { line, take } of items) {
+      const s = takeSegment(line, take, offsetSec2);
+      if (s) schedule(ctx, ctx.destination, take.buffer, Math.max(0, s.at - from), s.offset, s.duration);
+    }
+    const out = await ctx.startRendering();
+    return new Blob([encodeWav(out.getChannelData(0), sampleRate)], { type: "audio/wav" });
+  }
+  var VIDEO_TYPES = [
+    "video/mp4;codecs=avc1.4D0028,mp4a.40.2",
+    "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
+    "video/webm;codecs=vp9,opus",
+    "video/webm;codecs=vp8,opus",
+    "video/webm",
+    "video/mp4"
+  ];
+  function pickVideoType() {
+    if (typeof MediaRecorder === "undefined" || !HTMLCanvasElement.prototype.captureStream) return "";
+    return VIDEO_TYPES.find((m) => MediaRecorder.isTypeSupported(m)) || "";
+  }
+  var once = (el, ok) => new Promise((resolve, reject) => {
+    el.addEventListener(ok, resolve, { once: true });
+    el.addEventListener("error", () => reject(new Error("Video okunamad\u0131")), { once: true });
+  });
+  function exportVideo({ url, ctx, canvas, host, items, from, to, guide, offsetSec: offsetSec2 = 0, onProgress = () => {
+  } }) {
+    let cancelled = false;
+    let wake = () => {
+    };
+    const cancel = () => {
+      cancelled = true;
+      wake();
+    };
+    const run = async () => {
+      const mimeType = pickVideoType();
+      if (!mimeType) throw new Error("Bu taray\u0131c\u0131 video d\u0131\u015Fa aktarmay\u0131 desteklemiyor");
+      const v = document.createElement("video");
+      v.playsInline = true;
+      v.className = "export-source";
+      v.src = url;
+      host.append(v);
+      const sources = [];
+      const nodes = [];
+      let rec = null;
+      let raf = 0;
+      let stream = null;
+      try {
+        if (v.readyState < 1) await once(v, "loadedmetadata");
+        const scale = Math.min(1, 1280 / Math.max(v.videoWidth, v.videoHeight));
+        canvas.width = Math.max(2, Math.round(v.videoWidth * scale / 2) * 2);
+        canvas.height = Math.max(2, Math.round(v.videoHeight * scale / 2) * 2);
+        const g2d = canvas.getContext("2d");
+        if (Math.abs(v.currentTime - from) > 0.01) {
+          const seeked = once(v, "seeked");
+          v.currentTime = from;
+          await seeked;
+        }
+        if (v.readyState < 2) await once(v, "loadeddata");
+        if (cancelled) return null;
+        g2d.drawImage(v, 0, 0, canvas.width, canvas.height);
+        const out = ctx.createMediaStreamDestination();
+        const mix = ctx.createGain();
+        mix.connect(out);
+        mix.connect(ctx.destination);
+        const orig = ctx.createGain();
+        orig.gain.value = guide;
+        const el = ctx.createMediaElementSource(v);
+        el.connect(orig).connect(mix);
+        nodes.push(mix, orig, el);
+        stream = canvas.captureStream(30);
+        out.stream.getAudioTracks().forEach((t) => stream.addTrack(t));
+        rec = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 5e6, audioBitsPerSecond: 16e4 });
+        const chunks = [];
+        rec.ondataavailable = (e) => e.data.size && chunks.push(e.data);
+        await ctx.resume();
+        await v.play();
+        if (cancelled) return null;
+        rec.start(1e3);
+        const t0 = ctx.currentTime - v.currentTime;
+        const now = ctx.currentTime;
+        for (const { line, take } of items) {
+          const s = takeSegment(line, take, offsetSec2);
+          if (!s || s.at < from - 0.01 || s.at >= to) continue;
+          sources.push(schedule(ctx, mix, take.buffer, Math.max(now, t0 + s.at), s.offset, s.duration));
+          orig.gain.setValueAtTime(0, Math.max(now, t0 + line.start));
+          orig.gain.setValueAtTime(guide, Math.max(now, t0 + line.end));
+        }
+        await new Promise((resolve) => {
+          wake = resolve;
+          const step = () => {
+            if (cancelled) return;
+            g2d.drawImage(v, 0, 0, canvas.width, canvas.height);
+            onProgress(Math.min(1, Math.max(0, (v.currentTime - from) / (to - from))));
+            if (v.currentTime >= to || v.ended) return resolve();
+            raf = requestAnimationFrame(step);
+          };
+          step();
+        });
+        const stopped = new Promise((r) => rec.onstop = r);
+        rec.stop();
+        await stopped;
+        return cancelled ? null : new Blob(chunks, { type: mimeType.split(";")[0] });
+      } finally {
+        cancelAnimationFrame(raf);
+        if (rec && rec.state !== "inactive") rec.stop();
+        sources.forEach((s) => {
+          try {
+            s.stop();
+          } catch {
+          }
+        });
+        nodes.forEach((n) => n.disconnect());
+        stream?.getTracks().forEach((t) => t.stop());
+        v.pause();
+        v.removeAttribute("src");
+        v.load();
+        v.remove();
+      }
+    };
+    return { done: run(), cancel };
+  }
+
   // src/platform/web.js
   async function getMicStream() {
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -543,10 +809,6 @@ body.busy .line .actions .btn:not(.stop) { opacity: .45; pointer-events: none; }
       inAppWebView: looksLikeInAppWebView()
     };
   }
-  function createBlobUrl(blob) {
-    const url = URL.createObjectURL(blob);
-    return { url, dispose: () => URL.revokeObjectURL(url) };
-  }
   var storage = {
     get(key, fallback = null) {
       try {
@@ -574,6 +836,36 @@ body.busy .line .actions .btn:not(.stop) { opacity: .45; pointer-events: none; }
   function audioDiagnostics() {
     return { audioSession: navigator.audioSession ? navigator.audioSession.type : "desteklenmiyor" };
   }
+  async function saveFile(blob, name) {
+    const file = new File([blob], name, { type: blob.type });
+    const touch = window.matchMedia?.("(pointer: coarse)").matches;
+    if (touch && navigator.canShare?.({ files: [file] })) {
+      try {
+        await navigator.share({ files: [file] });
+        return;
+      } catch (err) {
+        if (err?.name === "AbortError") return;
+      }
+    }
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 6e4);
+  }
+  async function keepAwake() {
+    try {
+      const lock = await navigator.wakeLock.request("screen");
+      return () => lock.release().catch(() => {
+      });
+    } catch {
+      return () => {
+      };
+    }
+  }
 
   // src/ui/app.js
   var $ = (id) => document.getElementById(id);
@@ -598,6 +890,14 @@ body.busy .line .actions .btn:not(.stop) { opacity: .45; pointer-events: none; }
     preroll: $("preroll"),
     beep: $("beep"),
     dubOn: $("dubOn"),
+    exportBox: $("exportBox"),
+    exportRange: $("exportRange"),
+    exportCanvas: $("exportCanvas"),
+    exportReady: $("exportReady"),
+    exportInfo: $("exportInfo"),
+    btnExportVideo: $("btnExportVideo"),
+    btnExportAudio: $("btnExportAudio"),
+    btnSaveVideo: $("btnSaveVideo"),
     offset: $("offset"),
     btnSoundTest: $("btnSoundTest"),
     scriptText: $("scriptText"),
@@ -613,11 +913,10 @@ body.busy .line .actions .btn:not(.stop) { opacity: .45; pointer-events: none; }
   var state = {
     lines: [],
     selectedKey: null,
-    takes: /* @__PURE__ */ new Map(),
-    // Aşama 2'de dizi birden fazla take tutacak; şimdilik son take.
+    takes: new TakeStore(),
     source: null,
     mode: "idle",
-    // idle | rehearse | record | review | original
+    // idle | rehearse | record | review | original | export
     hasVideo: false
   };
   var mic = new MicRecorder({ getStream: getMicStream });
@@ -652,8 +951,7 @@ body.busy .line .actions .btn:not(.stop) { opacity: .45; pointer-events: none; }
     return state.lines.find((l) => l.key === state.selectedKey) || null;
   }
   function takeOf(line) {
-    const arr = state.takes.get(line.key);
-    return arr && arr.length ? arr[arr.length - 1] : null;
+    return state.takes.selected(line.key);
   }
   function setMode(mode) {
     state.mode = mode;
@@ -681,8 +979,10 @@ body.busy .line .actions .btn:not(.stop) { opacity: .45; pointer-events: none; }
       return;
     }
     player.stop("user");
-    for (const arr of state.takes.values()) arr.forEach((t) => t.dispose());
+    exportJob?.cancel();
     state.takes.clear();
+    exported = null;
+    renderLines();
     currentFile = file;
     retriedAsMp4 = false;
     els.diag.hidden = true;
@@ -765,13 +1065,12 @@ body.busy .line .actions .btn:not(.stop) { opacity: .45; pointer-events: none; }
   );
   els.wrap.addEventListener("drop", (e) => loadVideo(e.dataTransfer.files[0]));
   els.btnPlayPause.addEventListener("click", () => {
-    if (state.mode !== "idle") return player.stop("user");
+    if (state.mode !== "idle") return stopAll();
     if (els.video.paused) {
       if (state.takes.size) getPlayCtx().resume();
       els.video.play();
     } else els.video.pause();
   });
-  var DUB_LEAD = 0.3;
   var dubActive = /* @__PURE__ */ new Map();
   var ducked = false;
   async function decodeTake(take) {
@@ -804,13 +1103,13 @@ body.busy .line .actions .btn:not(.stop) { opacity: .45; pointer-events: none; }
       const take = takeOf(line);
       if (!take?.buffer) continue;
       if (t >= line.start && t < line.end) inLine = true;
-      if (t < Math.max(take.from, line.start - DUB_LEAD) || t >= take.to || dubActive.has(take)) continue;
-      const at = t - take.from + offset;
-      if (at >= take.buffer.duration) continue;
+      const seg = takeSegment(line, take, offset);
+      if (!seg || t < seg.at || t >= seg.at + seg.duration || dubActive.has(take)) continue;
+      const skip = t - seg.at;
       const src = playCtx.createBufferSource();
       src.buffer = take.buffer;
       src.connect(playCtx.destination);
-      src.start(playCtx.currentTime + Math.max(0, -at), Math.max(0, at), take.to - t);
+      src.start(0, seg.offset + skip, seg.duration - skip);
       dubActive.set(take, src);
     }
     for (const take of dubActive.keys()) if (t >= take.to) dubActive.delete(take);
@@ -826,6 +1125,7 @@ body.busy .line .actions .btn:not(.stop) { opacity: .45; pointer-events: none; }
     storage.set("script", text);
     const { lines, errors } = parseScript(text);
     state.lines = lines;
+    state.takes.relink(lines);
     if (!lines.some((l) => l.key === state.selectedKey)) state.selectedKey = lines[0]?.key ?? null;
     els.scriptErrors.replaceChildren(
       ...errors.map((e) => h("li", "", `Sat\u0131r ${e.lineNo}: ${e.message}`))
@@ -869,7 +1169,8 @@ ${t} - `;
         h("span", "mono", `#${i + 1}  ${formatTime(line.start)} \u2192 ${formatTime(line.end)}`),
         h("span", "", `${(line.end - line.start).toFixed(1)} sn`)
       );
-      if (takeOf(line)) meta.append(h("span", "badge", "\u2713 kay\u0131t var"));
+      const takes = state.takes.list(line.key);
+      if (takes.length) meta.append(h("span", "badge", `\u2713 ${takes.length} kay\u0131t`));
       const actions = h("div", "actions");
       const mk = (label, cls, fn, disabled = false) => {
         const b = h("button", "btn small " + cls, label);
@@ -887,11 +1188,56 @@ ${t} - `;
         mk("\u{1F3A7} Dinle", "", listenTake, !takeOf(line)),
         mk("Orijinal", "", listenOriginal)
       );
-      li.append(meta, h("div", "text", line.text), actions);
+      li.append(meta, h("div", "text", line.text));
+      if (takes.length) li.append(renderTakes(line, takes));
+      li.append(actions);
       li.addEventListener("click", () => selectLine(line.key, true));
       els.lineList.append(li);
     });
+    els.exportBox.hidden = state.takes.size === 0;
+    els.exportReady.hidden = !exported;
     renderTimeline();
+  }
+  function renderTakes(line, takes) {
+    const box = h("div", "takes");
+    const current = takeOf(line);
+    for (const take of takes) {
+      const on = take === current;
+      const chip = h("div", "take" + (on ? " selected" : ""));
+      const mk = (cls, label, title, fn) => {
+        const b = h("button", cls, label);
+        b.type = "button";
+        b.title = title;
+        b.setAttribute("aria-label", `Kay\u0131t ${take.no}: ${title}`);
+        b.addEventListener("click", (e) => {
+          e.stopPropagation();
+          if (state.mode === "idle") fn();
+        });
+        return b;
+      };
+      const pick = mk("pick", `${on ? "\u2605" : "\u2606"} Kay\u0131t ${take.no}`, "Bunu se\xE7 ve dinle", () => {
+        stopDub();
+        state.takes.select(line.key, take.id);
+        state.selectedKey = line.key;
+        exported = null;
+        renderLines();
+        listenTake(line);
+      });
+      pick.setAttribute("aria-pressed", String(on));
+      chip.append(
+        pick,
+        mk("dl", "\u2B07", "\u0130ndir (WAV)", () => downloadTake(line, take)),
+        mk("del", "\u2715", "Sil", () => {
+          if (!window.confirm(`Kay\u0131t ${take.no} silinsin mi? Geri al\u0131namaz.`)) return;
+          stopDub();
+          state.takes.remove(line.key, take.id);
+          exported = null;
+          renderLines();
+        })
+      );
+      box.append(chip);
+    }
+    return box;
   }
   function renderTimeline() {
     els.timeline.querySelectorAll(".seg").forEach((s) => s.remove());
@@ -1052,17 +1398,101 @@ ${t} - `;
     setMode("idle");
   }
   function saveTake(session, blob) {
-    const key = session.line.key;
-    const old = state.takes.get(key);
-    old?.forEach((t) => t.dispose());
-    const url = createBlobUrl(blob);
-    state.takes.set(key, [
-      { blob, url: url.url, dispose: url.dispose, from: session.from, to: session.to, createdAt: Date.now(), buffer: null }
-    ]);
-    decodeTake(takeOf(session.line)).catch(() => setStatus("Kay\u0131t al\u0131nd\u0131 ama ses \xE7\xF6z\xFClemedi, tekrar kaydet.", "error"));
-    setStatus('Kay\u0131t al\u0131nd\u0131. "\u{1F3A7} Dinle" bu repli\u011Fi, "\u25B6 Oynat" videoyu b\xFCt\xFCn kay\u0131tlar\u0131nla \xE7alar.', "ok");
+    const take = state.takes.add(session.line, { blob, from: session.from, to: session.to, createdAt: Date.now(), buffer: null });
+    exported = null;
+    decodeTake(take).catch(() => setStatus("Kay\u0131t al\u0131nd\u0131 ama ses \xE7\xF6z\xFClemedi, tekrar kaydet.", "error"));
+    setStatus("Kay\u0131t " + take.no + ' al\u0131nd\u0131 ve se\xE7ildi. "\u{1F3A7} Dinle" bu repli\u011Fi, "\u25B6 Oynat" videoyu b\xFCt\xFCn kay\u0131tlar\u0131nla \xE7alar.', "ok");
     renderLines();
   }
+  var exportJob = null;
+  var exported = null;
+  function stopAll() {
+    if (exportJob) exportJob.cancel();
+    else player.stop("user");
+  }
+  function baseName() {
+    const n = (currentFile?.name || "sahne").replace(/\.[^.]+$/, "");
+    return n.replace(/[^\p{L}\p{N} ._-]+/gu, "").trim() || "sahne";
+  }
+  function offsetSec() {
+    return (Number(els.offset.value) || 0) / 1e3;
+  }
+  async function exportPlan() {
+    const items = state.lines.map((line) => ({ line, take: takeOf(line) })).filter((x) => x.take);
+    if (!items.length) throw new Error("Senaryodaki repliklerde kay\u0131t yok");
+    for (const { take } of items) await decodeTake(take);
+    const dur = els.video.duration;
+    let from = 0;
+    let to = dur;
+    if (els.exportRange.value === "scene") {
+      from = Math.max(0, Math.min(...items.map((x) => x.line.start)) - 1);
+      to = Math.min(dur, Math.max(...items.map((x) => x.line.end)) + 1);
+    }
+    return { items, from, to, offsetSec: offsetSec() };
+  }
+  async function downloadTake(line, take) {
+    try {
+      await decodeTake(take);
+      const from = Math.max(take.from, line.start - 0.3);
+      const wav = await renderWav([{ line, take }], { from, to: take.to, offsetSec: offsetSec() });
+      const no = state.lines.indexOf(line) + 1;
+      await saveFile(wav, `${baseName()} - replik ${no} - kayit ${take.no}.wav`);
+    } catch (err) {
+      setStatus("Kay\u0131t indirilemedi: " + (err?.message || err), "error");
+    }
+  }
+  els.btnExportAudio.addEventListener("click", async () => {
+    if (state.mode !== "idle") return;
+    try {
+      const wav = await (async (p) => renderWav(p.items, p))(await exportPlan());
+      await saveFile(wav, `${baseName()} - dublaj sesi.wav`);
+      setStatus("Ses dosyas\u0131 haz\u0131r.", "ok");
+    } catch (err) {
+      setStatus("Ses haz\u0131rlanamad\u0131: " + (err?.message || err), "error");
+    }
+  });
+  els.btnExportVideo.addEventListener("click", async () => {
+    if (state.mode !== "idle" || !requireVideo()) return;
+    els.video.pause();
+    setAudioMode("playback");
+    getPlayCtx().resume();
+    setMode("export");
+    exported = null;
+    els.exportReady.hidden = true;
+    const release = await keepAwake();
+    try {
+      const plan = await exportPlan();
+      els.exportCanvas.hidden = false;
+      exportJob = exportVideo({
+        ...plan,
+        url: state.source.url,
+        ctx: playCtx,
+        canvas: els.exportCanvas,
+        host: els.wrap,
+        guide: guideLevel(),
+        onProgress: (p) => setStatus(`Video haz\u0131rlan\u0131yor\u2026 %${Math.round(p * 100)} (Durdur: iptal)`)
+      });
+      const blob = await exportJob.done;
+      if (blob) {
+        const ext = blob.type.includes("mp4") ? "mp4" : "webm";
+        exported = { blob, name: `${baseName()} - dublaj.${ext}` };
+        els.exportInfo.textContent = `Haz\u0131r: ${ext.toUpperCase()}, ${(blob.size / 1048576).toFixed(1)} MB`;
+        els.exportReady.hidden = false;
+        setStatus('Dublajl\u0131 video haz\u0131r. "Videoyu kaydet"e bas.', "ok");
+      } else setStatus("D\u0131\u015Fa aktarma iptal edildi.");
+    } catch (err) {
+      setStatus("Video haz\u0131rlanamad\u0131: " + (err?.message || err), "error");
+    } finally {
+      exportJob = null;
+      els.exportCanvas.hidden = true;
+      release();
+      setMode("idle");
+    }
+  });
+  els.btnSaveVideo.addEventListener("click", () => exported && saveFile(exported.blob, exported.name));
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden && exportJob) exportJob.cancel();
+  });
   els.btnMic.addEventListener("click", async () => {
     try {
       await mic.init();
@@ -1121,10 +1551,10 @@ ${t} - `;
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     const line = selectedLine();
     const idx = state.lines.findIndex((l) => l.key === state.selectedKey);
-    if (e.key === "Escape") return player.stop("user");
+    if (e.key === "Escape") return stopAll();
     if (e.key === " ") {
       e.preventDefault();
-      if (state.mode !== "idle") player.stop("user");
+      if (state.mode !== "idle") stopAll();
       else if (line) rehearse(line);
     } else if (e.key === "r" || e.key === "R") {
       if (line) record(line);
