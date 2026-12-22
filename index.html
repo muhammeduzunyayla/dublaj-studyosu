@@ -195,8 +195,8 @@ body.busy .line .actions .btn:not(.stop) { opacity: .45; pointer-events: none; }
         <summary>Ayarlar</summary>
         <div class="settings-grid">
           <label>Orijinal ses
-            <input type="range" id="guideVolume" min="0" max="100" value="0">
-            <span id="guideVolumeLabel" class="mono">0%</span>
+            <input type="range" id="guideVolume" min="0" max="100" value="50">
+            <span id="guideVolumeLabel" class="mono">50%</span>
           </label>
           <label>Hazırlık süresi
             <select id="preroll">
@@ -206,6 +206,7 @@ body.busy .line .actions .btn:not(.stop) { opacity: .45; pointer-events: none; }
             </select>
           </label>
           <label class="check"><input type="checkbox" id="beep" checked> Geri sayım sesi</label>
+          <label class="check"><input type="checkbox" id="dubOn" checked> Oynat'ta kayıtlarım çalsın</label>
           <button id="btnSoundTest" class="btn small" type="button">🔊 Ses testi</button>
           <label>Kayıt kayması (ms)
             <input type="number" id="offset" value="0" step="10" min="-1000" max="1000">
@@ -596,6 +597,7 @@ body.busy .line .actions .btn:not(.stop) { opacity: .45; pointer-events: none; }
     guideVolumeLabel: $("guideVolumeLabel"),
     preroll: $("preroll"),
     beep: $("beep"),
+    dubOn: $("dubOn"),
     offset: $("offset"),
     btnSoundTest: $("btnSoundTest"),
     scriptText: $("scriptText"),
@@ -764,9 +766,60 @@ body.busy .line .actions .btn:not(.stop) { opacity: .45; pointer-events: none; }
   els.wrap.addEventListener("drop", (e) => loadVideo(e.dataTransfer.files[0]));
   els.btnPlayPause.addEventListener("click", () => {
     if (state.mode !== "idle") return player.stop("user");
-    if (els.video.paused) els.video.play();
-    else els.video.pause();
+    if (els.video.paused) {
+      if (state.takes.size) getPlayCtx().resume();
+      els.video.play();
+    } else els.video.pause();
   });
+  var DUB_LEAD = 0.3;
+  var dubActive = /* @__PURE__ */ new Map();
+  var ducked = false;
+  async function decodeTake(take) {
+    if (!take.buffer) take.buffer = await getPlayCtx().decodeAudioData(await take.blob.arrayBuffer());
+    return take.buffer;
+  }
+  function stopDub() {
+    for (const src of dubActive.values()) {
+      try {
+        src.stop();
+      } catch {
+      }
+    }
+    dubActive.clear();
+  }
+  function updateDub(t) {
+    const v = els.video;
+    const on = state.mode === "idle" && state.hasVideo && els.dubOn.checked && !v.paused && !v.seeking && !v.ended && v.readyState >= 3;
+    if (!on) {
+      if (dubActive.size) stopDub();
+      if (ducked) {
+        ducked = false;
+        if (state.mode === "idle") setGuide(guideLevel());
+      }
+      return;
+    }
+    const offset = (Number(els.offset.value) || 0) / 1e3;
+    let inLine = false;
+    for (const line of state.lines) {
+      const take = takeOf(line);
+      if (!take?.buffer) continue;
+      if (t >= line.start && t < line.end) inLine = true;
+      if (t < Math.max(take.from, line.start - DUB_LEAD) || t >= take.to || dubActive.has(take)) continue;
+      const at = t - take.from + offset;
+      if (at >= take.buffer.duration) continue;
+      const src = playCtx.createBufferSource();
+      src.buffer = take.buffer;
+      src.connect(playCtx.destination);
+      src.start(playCtx.currentTime + Math.max(0, -at), Math.max(0, at), take.to - t);
+      dubActive.set(take, src);
+    }
+    for (const take of dubActive.keys()) if (t >= take.to) dubActive.delete(take);
+    if (inLine !== ducked) {
+      ducked = inLine;
+      setGuide(inLine ? 0 : guideLevel());
+    }
+  }
+  els.video.addEventListener("seeking", stopDub);
   var parseTimer = 0;
   function applyScript() {
     const text = els.scriptText.value;
@@ -945,13 +998,11 @@ ${t} - `;
     setAudioMode("playback");
     getPlayCtx();
     await playCtx.resume();
-    if (!take.buffer) {
-      try {
-        take.buffer = await playCtx.decodeAudioData(await take.blob.arrayBuffer());
-      } catch {
-        setStatus("Kay\u0131t \xE7\xF6z\xFClemedi.", "error");
-        return;
-      }
+    try {
+      await decodeTake(take);
+    } catch {
+      setStatus("Kay\u0131t \xE7\xF6z\xFClemedi.", "error");
+      return;
     }
     startSession("review", line, {
       from: take.from,
@@ -1008,7 +1059,8 @@ ${t} - `;
     state.takes.set(key, [
       { blob, url: url.url, dispose: url.dispose, from: session.from, to: session.to, createdAt: Date.now(), buffer: null }
     ]);
-    setStatus('Kay\u0131t al\u0131nd\u0131. "\u{1F3A7} Dinle" ile videoyla birlikte dinleyebilirsin.', "ok");
+    decodeTake(takeOf(session.line)).catch(() => setStatus("Kay\u0131t al\u0131nd\u0131 ama ses \xE7\xF6z\xFClemedi, tekrar kaydet.", "error"));
+    setStatus('Kay\u0131t al\u0131nd\u0131. "\u{1F3A7} Dinle" bu repli\u011Fi, "\u25B6 Oynat" videoyu b\xFCt\xFCn kay\u0131tlar\u0131nla \xE7alar.', "ok");
     renderLines();
   }
   els.btnMic.addEventListener("click", async () => {
@@ -1044,6 +1096,7 @@ ${t} - `;
     if (s.guide !== void 0) els.guideVolume.value = s.guide;
     if (s.preroll) els.preroll.value = s.preroll;
     if (s.beep !== void 0) els.beep.checked = s.beep;
+    if (s.dubOn !== void 0) els.dubOn.checked = s.dubOn;
     if (s.offset !== void 0) els.offset.value = s.offset;
     els.guideVolumeLabel.textContent = els.guideVolume.value + "%";
   }
@@ -1052,15 +1105,16 @@ ${t} - `;
       guide: Number(els.guideVolume.value),
       preroll: els.preroll.value,
       beep: els.beep.checked,
+      dubOn: els.dubOn.checked,
       offset: Number(els.offset.value) || 0
     });
   }
   els.guideVolume.addEventListener("input", () => {
     els.guideVolumeLabel.textContent = els.guideVolume.value + "%";
-    if (state.mode !== "original") setGuide(guideLevel());
+    if (state.mode !== "original" && !ducked) setGuide(guideLevel());
     saveSettings();
   });
-  [els.preroll, els.beep, els.offset].forEach((e) => e.addEventListener("change", saveSettings));
+  [els.preroll, els.beep, els.dubOn, els.offset].forEach((e) => e.addEventListener("change", saveSettings));
   document.addEventListener("keydown", (e) => {
     const tag = e.target.tagName;
     if (tag === "TEXTAREA" || tag === "INPUT" || tag === "SELECT") return;
@@ -1098,6 +1152,7 @@ ${t} - `;
     els.timeLabel.textContent = `${formatTime(t)} / ${formatTime(Number.isFinite(dur) ? dur : 0)}`;
     els.playhead.style.left = Number.isFinite(dur) && dur > 0 ? t / dur * 100 + "%" : "0%";
     els.meterFill.style.width = mic.ready ? Math.round(mic.getLevel() * 100) + "%" : "0%";
+    updateDub(t);
     requestAnimationFrame(frame);
   }
   setAudioMode("playback");
@@ -1106,7 +1161,7 @@ ${t} - `;
   applyScript();
   syncTransport();
   frame();
-  window.__dublaj = { state, player, mic };
+  window.__dublaj = { state, player, mic, dubActive };
 })();
 
 </script>
